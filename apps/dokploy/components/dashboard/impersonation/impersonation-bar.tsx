@@ -78,12 +78,12 @@ export const ImpersonationBar = () => {
 			});
 
 			const filteredUsers = response.data?.users.filter(
-				// @ts-ignore
+				// @ts-expect-error allowImpersonation is a user column the client session type omits
 				(user) => user.allowImpersonation && data?.user?.email !== user.email,
 			);
 
 			if (!response.error) {
-				// @ts-ignore
+				// @ts-expect-error the admin plugin's user type lacks the session user's lastName and twoFactorEnabled fields
 				setUsers(filteredUsers || []);
 			}
 		} catch (error) {

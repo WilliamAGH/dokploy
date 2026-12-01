@@ -485,6 +485,7 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 											<span>
 												Arguments are available only at build-time. See
 												documentation&nbsp;
+												{/* biome-ignore lint/a11y/noAmbiguousAnchorText: surrounding sentence identifies the documentation link */}
 												<a
 													className="text-primary"
 													href="https://docs.docker.com/build/building/variables/"
@@ -508,6 +509,7 @@ export const ShowPreviewSettings = ({ applicationId }: Props) => {
 												Secrets are specially designed for sensitive information
 												and are only available at build-time. See
 												documentation&nbsp;
+												{/* biome-ignore lint/a11y/noAmbiguousAnchorText: surrounding sentence identifies the documentation link */}
 												<a
 													className="text-primary"
 													href="https://docs.docker.com/build/building/secrets/"

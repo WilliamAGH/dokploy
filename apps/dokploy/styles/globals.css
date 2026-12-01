@@ -133,6 +133,7 @@
 }
 
 body[data-scroll-locked] [data-slot="sidebar-inset"] {
+	/* biome-ignore lint/complexity/noImportantStyles: overrides the Tailwind overflow-auto utility on the sidebar-inset main so Radix's data-scroll-locked body lock also stops that scroll container */
 	overflow: hidden !important;
 }
 
@@ -301,10 +302,12 @@ body[data-scroll-locked] [data-slot="sidebar-inset"] {
 
 @layer utilities {
 	.xterm-viewport {
+		/* biome-ignore lint/complexity/noImportantStyles: overrides xterm.css .xterm .xterm-viewport defaults, which set the viewport absolute-fill with square corners */
 		border-radius: 0.75rem /* 12px */ !important;
 	}
 
 	.xterm .xterm-viewport {
+		/* biome-ignore lint/complexity/noImportantStyles: overrides xterm.css .xterm .xterm-viewport { overflow-y: scroll } */
 		overflow-y: auto !important;
 	}
 
@@ -369,7 +372,9 @@ body[data-scroll-locked] [data-slot="sidebar-inset"] {
 		}
 
 		.swagger-ui .info {
+			/* biome-ignore lint/complexity/noImportantStyles: overrides swagger-ui.css .swagger-ui .info { margin: 50px 0 } */
 			margin: 0px !important;
+			/* biome-ignore lint/complexity/noImportantStyles: overrides swagger-ui.css .swagger-ui .info block, whose base rule leaves no top padding */
 			padding-top: 1rem !important;
 		}
 	}
@@ -401,7 +406,9 @@ body[data-scroll-locked] [data-slot="sidebar-inset"] {
 }
 
 .xterm-bg-257.xterm-fg-257 {
+	/* biome-ignore lint/complexity/noImportantStyles: overrides the xterm.js DOM renderer palette class xterm-bg-257 for the terminal paste highlight */
 	background-color: var(--terminal-paste) !important;
+	/* biome-ignore lint/complexity/noImportantStyles: overrides the xterm.js DOM renderer palette class xterm-fg-257 for the terminal paste highlight text */
 	color: currentColor !important;
 }
 
@@ -413,15 +420,19 @@ body[data-scroll-locked] [data-slot="sidebar-inset"] {
 /* HubSpot Widget - Force light color-scheme to prevent white background */
 #hubspot-messages-iframe-container,
 #hubspot-messages-iframe-container * {
+	/* biome-ignore lint/complexity/noImportantStyles: overrides styles the HubSpot chat widget injects on its iframe container and descendants */
 	background-color: transparent !important;
+	/* biome-ignore lint/complexity/noImportantStyles: overrides the color-scheme the HubSpot chat widget injects on its iframe container, forcing light to prevent the dark-mode white background */
 	color-scheme: light !important;
 }
 
 #hubspot-messages-iframe-container .hs-shadow-container {
+	/* biome-ignore lint/complexity/noImportantStyles: overrides HubSpot's own .hs-shadow-container display so the widget's shadow layer stays hidden */
 	display: none !important;
 }
 
 #hubspot-conversations-iframe {
+	/* biome-ignore lint/complexity/noImportantStyles: overrides the color-scheme the HubSpot conversations iframe injects, forcing light to match the messages widget */
 	color-scheme: light !important;
 }
 
@@ -580,6 +591,7 @@ body[data-scroll-locked] [data-slot="sidebar-inset"] {
 	@media (prefers-reduced-motion: reduce) {
 		.t-panel-slide-x,
 		.t-panel-track {
+			/* biome-ignore lint/complexity/noImportantStyles: overrides the transition declarations of .t-panel-slide-x and .t-panel-track above so prefers-reduced-motion disables the panel animation */
 			transition: none !important;
 		}
 	}

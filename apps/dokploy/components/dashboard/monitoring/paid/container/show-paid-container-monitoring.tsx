@@ -88,7 +88,7 @@ export const ContainerPaidMonitoring = ({ appName, baseUrl, token }: Props) => {
 		},
 		{
 			refetchInterval:
-				dataPoints === "all" ? undefined : Number.parseInt(refreshInterval),
+				dataPoints === "all" ? undefined : Number.parseInt(refreshInterval, 10),
 			enabled: !!appName,
 		},
 	);
@@ -96,9 +96,9 @@ export const ContainerPaidMonitoring = ({ appName, baseUrl, token }: Props) => {
 	useEffect(() => {
 		if (!data) return;
 
-		// @ts-ignore
+		// @ts-expect-error the formatted metric rows do not match the state's declared metrics type
 		setHistoricalData(data);
-		// @ts-ignore
+		// @ts-expect-error the formatted metric rows do not match the state's declared metrics type
 		setMetrics(data[data.length - 1]);
 	}, [data]);
 

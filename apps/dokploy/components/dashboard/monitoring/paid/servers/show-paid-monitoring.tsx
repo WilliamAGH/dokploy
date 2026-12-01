@@ -80,7 +80,7 @@ export const ShowPaidMonitoring = ({
 		},
 		{
 			refetchInterval:
-				dataPoints === "all" ? undefined : Number.parseInt(refreshInterval),
+				dataPoints === "all" ? undefined : Number.parseInt(refreshInterval, 10),
 			enabled: true,
 		},
 	);
@@ -109,9 +109,9 @@ export const ShowPaidMonitoring = ({
 			uptime: metric.uptime,
 		}));
 
-		// @ts-ignore
+		// @ts-expect-error the formatted metric rows do not match the state's declared metrics type
 		setHistoricalData(formattedData);
-		// @ts-ignore
+		// @ts-expect-error the formatted metric rows do not match the state's declared metrics type
 		setMetrics(formattedData[formattedData.length - 1] || {});
 	}, [data]);
 

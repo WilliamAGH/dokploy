@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 
 function InputGroup({ className, ...props }: React.ComponentProps<"div">) {
 	return (
+		// biome-ignore lint/a11y/useSemanticElements: the shadcn InputGroup is a presentational grouping wrapper; a fieldset would add default form styling and change the layout
 		<div
 			data-slot="input-group"
 			role="group"
@@ -48,6 +49,7 @@ function InputGroupAddon({
 	...props
 }: React.ComponentProps<"div"> & VariantProps<typeof inputGroupAddonVariants>) {
 	return (
+		// biome-ignore lint/a11y/useSemanticElements: the shadcn InputGroupAddon is a presentational grouping wrapper; a fieldset would add default form styling and change the layout
 		<div
 			role="group"
 			data-slot="input-group-addon"

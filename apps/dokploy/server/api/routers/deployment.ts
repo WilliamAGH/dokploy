@@ -261,7 +261,7 @@ export const deploymentRouter = createTRPCRouter({
 			const serviceId =
 				deployment.applicationId ||
 				deployment.composeId ||
-				(volumeBackup && volumeBackup[`${volumeBackup.serviceType}Id`]);
+				volumeBackup?.[`${volumeBackup.serviceType}Id`];
 			if (serviceId) {
 				await checkServicePermissionAndAccess(ctx, serviceId, {
 					deployment: ["read"],

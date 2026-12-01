@@ -82,14 +82,14 @@ export const createTRPCContext = async (opts: CreateNextContextOptions) => {
 	return createInnerTRPCContext({
 		req,
 		res,
-		// @ts-ignore
+		// @ts-expect-error better-auth's Session type omits the activeOrganizationId field the context requires
 		session: session
 			? {
 					...session,
 					activeOrganizationId: session.activeOrganizationId || "",
 				}
 			: null,
-		// @ts-ignore
+		// @ts-expect-error better-auth's User type omits the enterprise license fields the context requires
 		user: user
 			? {
 					...user,

@@ -170,8 +170,11 @@ export const ShowBilling = () => {
 
 	const useNewPricing = data?.hobbyProductId && data?.startupProductId;
 	const products = data?.products.filter((product) => {
-		// @ts-ignore
-		const interval = product?.default_price?.recurring?.interval;
+		const defaultPrice = product?.default_price;
+		const interval =
+			typeof defaultPrice === "object"
+				? defaultPrice?.recurring?.interval
+				: undefined;
 		return isAnnual ? interval === "year" : interval === "month";
 	});
 

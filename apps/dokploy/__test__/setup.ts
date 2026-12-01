@@ -14,6 +14,7 @@ vi.mock("@dokploy/server/db", () => {
 	chain.returning = () => Promise.resolve([{}]);
 	chain.from = () => chain;
 	chain.innerJoin = () => chain;
+	// biome-ignore lint/suspicious/noThenProperty: the mock query builder must be awaitable, like the real Drizzle builder it replaces
 	chain.then = (resolve: (value: unknown) => void) => {
 		resolve([]);
 	};

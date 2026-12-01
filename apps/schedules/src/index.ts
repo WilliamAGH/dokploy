@@ -111,7 +111,7 @@ process.on("unhandledRejection", (reason, _promise) => {
 	);
 });
 
-const port = Number.parseInt(process.env.PORT || "3000");
+const port = Number.parseInt(process.env.PORT || "3000", 10);
 
 logger.info("Starting Schedules Server ✅", port);
 serve({ fetch: app.fetch, port });
