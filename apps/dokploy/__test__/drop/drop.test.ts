@@ -11,10 +11,10 @@ const { APPLICATIONS_PATH } = paths();
 vi.mock("@dokploy/server/constants", async (importOriginal) => {
 	const actual = await importOriginal();
 	return {
-		// @ts-expect-error
+		// @ts-expect-error importOriginal() returns unknown, so its exports cannot be spread untyped
 		...actual,
 		paths: () => ({
-			// @ts-expect-error
+			// @ts-expect-error importOriginal() returns unknown, so paths() is not typed on it
 			...actual.paths(),
 			BASE_PATH: OUTPUT_BASE,
 			APPLICATIONS_PATH: OUTPUT_BASE,

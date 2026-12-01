@@ -5,13 +5,13 @@ const result = dotenv.config({ path: ".env.production" });
 
 function prepareDefine(config: DotenvParseOutput | undefined) {
 	const define = {};
-	// @ts-expect-error
+	// @ts-expect-error config is undefined when .env.production is missing
 	for (const [key, value] of Object.entries(config)) {
 		// Skip DATABASE_URL to allow runtime environment variable override
 		if (key === "DATABASE_URL") {
 			continue;
 		}
-		// @ts-expect-error
+		// @ts-expect-error define starts as {} and has no index signature
 		define[`process.env.${key}`] = JSON.stringify(value);
 	}
 	return define;

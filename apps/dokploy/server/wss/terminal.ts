@@ -39,13 +39,13 @@ export const getPublicIpWithFallback = async () => {
 	} catch (error) {
 		console.log(
 			"Error to obtain public IPv4 address, falling back to IPv6",
-			// @ts-expect-error
+			// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 			error.message,
 		);
 		try {
 			ip = await publicIpv6();
 		} catch (error) {
-			// @ts-expect-error
+			// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 			console.error("Error to obtain public IPv6 address", error.message);
 			ip = null;
 		}
@@ -231,7 +231,7 @@ export const setupTerminalWebSocketServer = (
 							}
 							stream.write(text);
 						} catch (error) {
-							// @ts-expect-error
+							// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 							const errorMessage = error?.message as unknown as string;
 							ws.send(errorMessage);
 						}

@@ -140,7 +140,7 @@ export const setupDockerContainerTerminalWebSocketServer = (
 									}
 									stream.write(text);
 								} catch (error) {
-									// @ts-expect-error
+									// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 									const errorMessage = error?.message as unknown as string;
 									ws.send(errorMessage);
 								}
@@ -205,14 +205,14 @@ export const setupDockerContainerTerminalWebSocketServer = (
 						}
 						ptyProcess.write(text);
 					} catch (error) {
-						// @ts-expect-error
+						// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 						const errorMessage = error?.message as unknown as string;
 						ws.send(errorMessage);
 					}
 				});
 			}
 		} catch (error) {
-			// @ts-expect-error
+			// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 			const errorMessage = error?.message as unknown as string;
 
 			ws.send(errorMessage);

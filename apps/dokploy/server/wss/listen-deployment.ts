@@ -183,7 +183,7 @@ export const setupDeploymentLogsWebSocketServer = (
 				sshClient.end();
 			}
 			if (ws.readyState === ws.OPEN) {
-				// @ts-expect-error
+				// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 				const errorMessage = error?.message as unknown as string;
 				ws.send(errorMessage || "An error occurred");
 				ws.close();

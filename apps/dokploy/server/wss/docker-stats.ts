@@ -173,7 +173,7 @@ export const setupDockerStatsMonitoringSocketServer = (
 					}),
 				);
 			} catch (error) {
-				// @ts-expect-error
+				// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 				ws.close(4000, `Error: ${error.message}`);
 			}
 		}, 1300);

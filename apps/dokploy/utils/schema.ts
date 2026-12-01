@@ -5,7 +5,7 @@ if (typeof window === "undefined") {
 	void (async () => {
 		const undici = await import("undici");
 		globalThis.File = undici.File as any;
-		// @ts-expect-error
+		// @ts-expect-error Node's globalThis type declares no FileList
 		globalThis.FileList = undici.FileList as any;
 	})();
 }

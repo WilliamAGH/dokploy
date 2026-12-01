@@ -190,14 +190,14 @@ export const setupDockerContainerLogsWebSocketServer = (
 						}
 						ptyProcess.write(command.toString());
 					} catch (error) {
-						// @ts-expect-error
+						// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 						const errorMessage = error?.message as unknown as string;
 						ws.send(errorMessage);
 					}
 				});
 			}
 		} catch (error) {
-			// @ts-expect-error
+			// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 			const errorMessage = error?.message as unknown as string;
 
 			ws.send(errorMessage);
