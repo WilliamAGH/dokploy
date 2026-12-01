@@ -15,20 +15,19 @@ export const getShell = () => {
 };
 
 export const getPublicIpWithFallback = async () => {
-	// @ts-ignore
-	let ip = null;
+	let ip: string | null = null;
 	try {
 		ip = await publicIpv4();
 	} catch (error) {
 		console.log(
 			"Error obtaining public IPv4 address, falling back to IPv6",
-			// @ts-ignore
+			// @ts-expect-error - catch binding is unknown; message is read from the thrown value
 			error.message,
 		);
 		try {
 			ip = await publicIpv6();
 		} catch (error) {
-			// @ts-ignore
+			// @ts-expect-error - catch binding is unknown; message is read from the thrown value
 			console.error("Error obtaining public IPv6 address", error.message);
 			ip = null;
 		}

@@ -9,15 +9,14 @@
 		"ignoreUnknown": true,
 		"includes": [
 			"**",
-			"!**/.docker",
-			"!**/.next/**",
-			"!**/dist",
-			"!**/drizzle/**",
-			"!node_modules/**",
-			"!packages/server/package.json"
+			"!**/drizzle",
+			"!packages/server/package.json",
+			"!!**/.next",
+			"!!**/node_modules",
+			"!!**/.docker",
+			"!!**/dist"
 		],
-		"maxSize": 2097152,
-		"experimentalScannerIgnores": [".next", "node_modules", ".docker", "dist"]
+		"maxSize": 2097152
 	},
 	"css": { "parser": { "tailwindDirectives": true } },
 	"assist": { "actions": { "source": { "organizeImports": "on" } } },

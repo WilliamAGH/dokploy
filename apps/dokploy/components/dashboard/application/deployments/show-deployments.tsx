@@ -133,8 +133,7 @@ export const ShowDeployments = ({
 		const mostRecentDeployment = deployments[0];
 
 		if (
-			!mostRecentDeployment ||
-			mostRecentDeployment.status !== "running" ||
+			mostRecentDeployment?.status !== "running" ||
 			!mostRecentDeployment.startedAt
 		) {
 			return null;
@@ -421,7 +420,7 @@ export const ShowDeployments = ({
 																deploymentId: deployment.deploymentId,
 															});
 															toast.success("Deployment deleted successfully");
-														} catch (error) {
+														} catch (_error) {
 															toast.error("Error deleting deployment");
 														} finally {
 															setRemovingDeploymentIds((deploymentIds) => {

@@ -57,6 +57,8 @@ function BreadcrumbLink({
 
 function BreadcrumbPage({ className, ...props }: React.ComponentProps<"span">) {
 	return (
+		// biome-ignore lint/a11y/useFocusableInteractive: shadcn breadcrumb page is a non-link current-page marker with role="link"; making it focusable would change the rendered markup.
+		// biome-ignore lint/a11y/useSemanticElements: shadcn breadcrumb page must stay a span to match the shadcn markup contract; switching to an anchor would change the rendered element.
 		<span
 			data-slot="breadcrumb-page"
 			role="link"

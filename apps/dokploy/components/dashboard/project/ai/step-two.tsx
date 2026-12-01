@@ -19,7 +19,7 @@ import { api } from "@/utils/api";
 import type { TemplateInfo } from "./template-generator";
 
 export interface StepProps {
-	stepper?: any;
+	stepper?: unknown;
 	templateInfo: TemplateInfo;
 	setTemplateInfo: React.Dispatch<React.SetStateAction<TemplateInfo>>;
 }
@@ -61,7 +61,7 @@ export const StepTwo = ({ templateInfo, setTemplateInfo }: StepProps) => {
 		if (!selectedVariant) return;
 
 		const updatedEnvVariables = [...selectedVariant.envVariables];
-		// @ts-ignore
+		// @ts-expect-error an out-of-range index makes the spread entry's fields optional where the array type requires them
 		updatedEnvVariables[index] = {
 			...updatedEnvVariables[index],
 			[field]: value,
@@ -104,7 +104,7 @@ export const StepTwo = ({ templateInfo, setTemplateInfo }: StepProps) => {
 		if (!selectedVariant) return;
 
 		const updatedDomains = [...selectedVariant.domains];
-		// @ts-ignore
+		// @ts-expect-error an out-of-range index makes the spread entry's fields optional where the array type requires them
 		updatedDomains[index] = {
 			...updatedDomains[index],
 			[field]: value,
@@ -370,7 +370,7 @@ export const StepTwo = ({ templateInfo, setTemplateInfo }: StepProps) => {
 																	handleDomainChange(
 																		index,
 																		"port",
-																		Number.parseInt(e.target.value),
+																		Number.parseInt(e.target.value, 10),
 																	)
 																}
 																placeholder="Port"

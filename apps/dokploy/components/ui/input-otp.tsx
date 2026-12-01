@@ -69,6 +69,7 @@ function InputOTPSlot({
 
 function InputOTPSeparator({ ...props }: React.ComponentProps<"div">) {
 	return (
+		// biome-ignore lint/a11y/useFocusableInteractive lint/a11y/useSemanticElements: the separator is a static visual divider that wraps an icon inside a flex row, so it takes no tab stop and cannot become a void hr
 		<div
 			data-slot="input-otp-separator"
 			className="flex items-center [&_svg:not([class*='size-'])]:size-4"

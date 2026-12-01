@@ -45,9 +45,7 @@ export const Terminal: React.FC<Props> = ({ id, serverId }) => {
 		term.loadAddon(clipboardAddon);
 		fixMacOsAltKeys(term);
 
-		// @ts-ignore
-		term.open(termRef.current);
-		// @ts-ignore
+		term.open(termRef.current!);
 		term.loadAddon(addonFit);
 		addonFit.fit();
 
