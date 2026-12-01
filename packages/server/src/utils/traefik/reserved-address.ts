@@ -8,6 +8,8 @@ import type Dockerode from "dockerode";
  */
 export const TRAEFIK_NETWORK = "dokploy-network";
 export const MAX_RESERVED_ATTEMPTS = 8;
+/** Total time the recreate spends on reserved addresses before attaching dynamically. */
+export const RESERVED_ATTACH_BUDGET_MS = 60_000;
 
 const toInt = (ip: string): number | null => {
 	const parts = ip.split(".");
@@ -71,33 +73,40 @@ export const traefikAddressCandidates = ({
 	if (currentInt !== null && isReserved(currentInt)) {
 		candidates.push(toIp(currentInt));
 	}
-	for (
-		let value = network.last - 1;
-		value > network.first && candidates.length < limit;
-		value--
-	) {
+	let value = network.last - 1;
+	while (value > network.first && candidates.length < limit) {
+		if (value >= dynamic.first && value <= dynamic.last) {
+			value = dynamic.first - 1;
+			continue;
+		}
 		if (value !== currentInt && isReserved(value)) {
 			candidates.push(toIp(value));
 		}
+		value--;
 	}
 	return candidates;
 };
 
-/** Reads the network's IPv4 plan and Traefik's current address before a recreate. */
+/**
+ * Reads the network's IPv4 plan and Traefik's current address before a
+ * recreate. A Swarm worker shows the overlay only while something on it is
+ * attached, so after Traefik failed to attach the plan can be unreadable; the
+ * container still records the address it asked for, and that is tried first.
+ */
 export const readTraefikAddressCandidates = async (
 	docker: Dockerode,
 	containerName: string,
 ): Promise<string[]> => {
+	let current: string | undefined;
+	try {
+		const container = await docker.getContainer(containerName).inspect();
+		const endpoint = container.NetworkSettings?.Networks?.[TRAEFIK_NETWORK];
+		current = endpoint?.IPAMConfig?.IPv4Address || endpoint?.IPAddress;
+	} catch {}
 	try {
 		const network = await docker.getNetwork(TRAEFIK_NETWORK).inspect();
 		const configs: Array<Record<string, string>> = network.IPAM?.Config ?? [];
 		const config = configs.find((entry) => entry.Subnet?.includes("."));
-		let current: string | undefined;
-		try {
-			const container = await docker.getContainer(containerName).inspect();
-			const endpoint = container.NetworkSettings?.Networks?.[TRAEFIK_NETWORK];
-			current = endpoint?.IPAMConfig?.IPv4Address || endpoint?.IPAddress;
-		} catch {}
 		return traefikAddressCandidates({
 			subnet: config?.Subnet,
 			ipRange: config?.IPRange,
@@ -105,6 +114,18 @@ export const readTraefikAddressCandidates = async (
 			current,
 		});
 	} catch {
-		return [];
+		console.log(
+			`${TRAEFIK_NETWORK} plan unreadable on this node; retrying Traefik's recorded address ${current ?? "(none)"}`,
+		);
+		return current ? [current] : [];
 	}
 };
+
+/**
+ * Start failures that no other overlay address can fix (a host port or bind
+ * mount problem), so trying further reserved addresses only extends downtime.
+ */
+export const isHostStartFailure = (error: unknown) =>
+	/port is already allocated|bind: address already in use|bind source path/i.test(
+		error instanceof Error ? error.message : String(error),
+	);

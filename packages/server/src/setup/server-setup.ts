@@ -760,7 +760,11 @@ export const connectTraefikToReservedAddress = () => `
 		gw=-1; [ -n "$gateway" ] && gw=$(traefik_ip_to_int "$gateway")
 		value=$(( last - 1 ))
 		while [ "$value" -gt "$first" ] && [ "$tries" -lt ${MAX_RESERVED_ATTEMPTS} ]; do
-			if [ "$value" -ne "$gw" ] && { [ "$value" -lt "$rfirst" ] || [ "$value" -gt "$rlast" ]; }; then
+			if [ "$value" -ge "$rfirst" ] && [ "$value" -le "$rlast" ]; then
+				value=$(( rfirst - 1 ))
+				continue
+			fi
+			if [ "$value" -ne "$gw" ]; then
 				tries=$(( tries + 1 ))
 				address=$(traefik_int_to_ip "$value")
 				if $SUDO_CMD docker network connect --ip "$address" ${TRAEFIK_NETWORK} dokploy-traefik; then

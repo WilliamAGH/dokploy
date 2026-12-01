@@ -13,6 +13,8 @@ import { paths } from "../constants";
 import { getRemoteDocker } from "../utils/servers/remote-docker";
 import type { FileConfig } from "../utils/traefik/file-types";
 import {
+	isHostStartFailure,
+	RESERVED_ATTACH_BUDGET_MS,
 	readTraefikAddressCandidates,
 	TRAEFIK_NETWORK,
 } from "../utils/traefik/reserved-address";
@@ -125,7 +127,9 @@ export const initializeStandaloneTraefik = async ({
 		await new Promise((resolve) => setTimeout(resolve, 5000));
 	} catch {}
 
+	const deadline = Date.now() + RESERVED_ATTACH_BUDGET_MS;
 	for (const address of reserved) {
+		if (Date.now() > deadline) break;
 		try {
 			await docker.createContainer(withTraefikNetwork(settings, address));
 			await docker.getContainer(containerName).start();
@@ -136,6 +140,7 @@ export const initializeStandaloneTraefik = async ({
 			try {
 				await docker.getContainer(containerName).remove({ force: true });
 			} catch {}
+			if (isHostStartFailure(error)) break;
 		}
 	}
 

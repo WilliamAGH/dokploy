@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { connectTraefikToReservedAddress } from "@dokploy/server/setup/server-setup";
 import { initializeStandaloneTraefik } from "@dokploy/server/setup/traefik-setup";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { getRemoteDockerMock } = vi.hoisted(() => ({
 	getRemoteDockerMock: vi.fn(),
@@ -18,23 +18,33 @@ type Endpoints = Record<string, { IPAMConfig?: { IPv4Address?: string } }>;
 
 /**
  * A daemon holding one Traefik at `current` on a network with the given IPAM
- * plan; starting at an address in `taken` fails the way an occupied address does.
+ * plan; starting at an address in `taken` fails the way an occupied address does,
+ * `networkUnreadable` makes the node unable to read the network, and
+ * `startError` fails every start with that message.
  */
 const fakeDocker = ({
 	ipam,
 	current,
 	taken = [],
+	networkUnreadable = false,
+	startError,
 }: {
 	ipam: Record<string, string>;
 	current?: string;
 	taken?: string[];
+	networkUnreadable?: boolean;
+	startError?: string;
 }) => {
 	const created: Endpoints[] = [];
 	const removed: number[] = [];
 	const docker = {
 		pull: vi.fn().mockResolvedValue(undefined),
 		getNetwork: () => ({
-			inspect: async () => ({ IPAM: { Driver: "default", Config: [ipam] } }),
+			inspect: async () => {
+				if (networkUnreadable)
+					throw new Error("network dokploy-network not found");
+				return { IPAM: { Driver: "default", Config: [ipam] } };
+			},
 		}),
 		createContainer: vi.fn(
 			async (options: { NetworkingConfig: { EndpointsConfig: Endpoints } }) => {
@@ -58,6 +68,7 @@ const fakeDocker = ({
 				removed.push(created.length);
 			},
 			start: async () => {
+				if (startError) throw new Error(startError);
 				const address =
 					created.at(-1)?.["dokploy-network"]?.IPAMConfig?.IPv4Address;
 				if (address && taken.includes(address)) {
@@ -84,6 +95,10 @@ describe("initializeStandaloneTraefik network address", () => {
 			fn();
 			return 0;
 		}) as unknown as typeof setTimeout);
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
 	});
 
 	const ipam = {
@@ -134,6 +149,31 @@ describe("initializeStandaloneTraefik network address", () => {
 			...reservedTop,
 			"dynamic",
 		]);
+	});
+
+	it("retries the recorded address when the node cannot read the network", async () => {
+		const fake = fakeDocker({
+			ipam,
+			current: "10.0.1.253",
+			networkUnreadable: true,
+		});
+		getRemoteDockerMock.mockResolvedValue(fake.docker);
+
+		await initializeStandaloneTraefik({ serverId: "server" });
+
+		expect(attachedAddresses(fake.created)).toEqual(["10.0.1.253"]);
+	});
+
+	it("stops trying reserved addresses when a host port is taken", async () => {
+		const fake = fakeDocker({
+			ipam,
+			startError: "Bind for 0.0.0.0:80 failed: port is already allocated",
+		});
+		getRemoteDockerMock.mockResolvedValue(fake.docker);
+
+		await initializeStandaloneTraefik({ serverId: "server" });
+
+		expect(attachedAddresses(fake.created)).toEqual(["10.0.1.254", "dynamic"]);
 	});
 
 	it("attaches dynamically on a network without a dynamic range", async () => {
@@ -187,6 +227,12 @@ describe("server setup Traefik network address", () => {
 		).toEqual([
 			"network connect --ip 10.0.1.254 dokploy-network dokploy-traefik",
 			"network connect --ip 10.0.1.253 dokploy-network dokploy-traefik",
+		]);
+	});
+
+	it("skips a dynamic range at the top of the subnet", () => {
+		expect(runSetupConnect("10.0.1.0/24|10.0.1.128/25|10.0.1.1", [])).toEqual([
+			"network connect --ip 10.0.1.127 dokploy-network dokploy-traefik",
 		]);
 	});
 
