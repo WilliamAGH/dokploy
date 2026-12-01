@@ -12,6 +12,10 @@ import { stringify } from "yaml";
 import { paths } from "../constants";
 import { getRemoteDocker } from "../utils/servers/remote-docker";
 import type { FileConfig } from "../utils/traefik/file-types";
+import {
+	readTraefikAddressCandidates,
+	TRAEFIK_NETWORK,
+} from "../utils/traefik/reserved-address";
 import type { MainTraefikConfig } from "../utils/traefik/types";
 
 export const TRAEFIK_SSL_PORT =
@@ -91,11 +95,6 @@ export const initializeStandaloneTraefik = async ({
 	const settings: ContainerCreateOptions = {
 		name: containerName,
 		Image: imageName,
-		NetworkingConfig: {
-			EndpointsConfig: {
-				"dokploy-network": {},
-			},
-		},
 		ExposedPorts: exposedPorts,
 		HostConfig: {
 			RestartPolicy: {
@@ -119,14 +118,29 @@ export const initializeStandaloneTraefik = async ({
 	} catch (error) {
 		console.log("Traefik Image Not Found: Pulling ", error);
 	}
+	const reserved = await readTraefikAddressCandidates(docker, containerName);
 	try {
 		const container = docker.getContainer(containerName);
 		await container.remove({ force: true });
 		await new Promise((resolve) => setTimeout(resolve, 5000));
 	} catch {}
 
+	for (const address of reserved) {
+		try {
+			await docker.createContainer(withTraefikNetwork(settings, address));
+			await docker.getContainer(containerName).start();
+			console.log(`Traefik Started at reserved address ${address} ✅`);
+			return;
+		} catch (error) {
+			console.log(`Traefik could not attach at ${address}: `, error);
+			try {
+				await docker.getContainer(containerName).remove({ force: true });
+			} catch {}
+		}
+	}
+
 	try {
-		await docker.createContainer(settings);
+		await docker.createContainer(withTraefikNetwork(settings));
 		const newContainer = docker.getContainer(containerName);
 		await newContainer.start();
 		console.log("Traefik Started ✅");
@@ -134,6 +148,20 @@ export const initializeStandaloneTraefik = async ({
 		console.log("Traefik Not Found: Starting ", error);
 	}
 };
+
+const withTraefikNetwork = (
+	settings: ContainerCreateOptions,
+	address?: string,
+): ContainerCreateOptions => ({
+	...settings,
+	NetworkingConfig: {
+		EndpointsConfig: {
+			[TRAEFIK_NETWORK]: address
+				? { IPAMConfig: { IPv4Address: address } }
+				: {},
+		},
+	},
+});
 
 export const initializeTraefikService = async ({
 	env,

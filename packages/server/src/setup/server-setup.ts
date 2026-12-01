@@ -20,6 +20,10 @@ import {
 import slug from "slugify";
 import { Client } from "ssh2";
 import { recreateDirectory } from "../utils/filesystem/directory";
+import {
+	MAX_RESERVED_ATTEMPTS,
+	TRAEFIK_NETWORK,
+} from "../utils/traefik/reserved-address";
 import { setupMonitoring } from "./monitoring-setup";
 
 const generateToken = () => {
@@ -727,13 +731,49 @@ export const createTraefikInstance = () => {
 				-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp \
 				traefik:v$TRAEFIK_VERSION
 
-			$SUDO_CMD docker network connect dokploy-network dokploy-traefik;
+			${connectTraefikToReservedAddress()}
 			echo "Traefik version $TRAEFIK_VERSION installed ✅"
 		fi
 	`;
 
 	return command;
 };
+
+/**
+ * Attaches the new Traefik at the highest free address outside the network's
+ * dynamic range (see utils/traefik/reserved-address.ts); without a dynamic
+ * range, or when no reserved address attaches, it attaches dynamically.
+ */
+export const connectTraefikToReservedAddress = () => `
+	traefik_ip_to_int() { local IFS=.; set -- $1; echo $(( ($1 << 24) + ($2 << 16) + ($3 << 8) + $4 )); }
+	traefik_int_to_ip() { echo "$(( ($1 >> 24) & 255 )).$(( ($1 >> 16) & 255 )).$(( ($1 >> 8) & 255 )).$(( $1 & 255 ))"; }
+	traefik_connect_reserved() {
+		local plan subnet rest range gateway size first last rsize rfirst rlast gw value address tries=0
+		plan=$($SUDO_CMD docker network inspect ${TRAEFIK_NETWORK} --format '{{range .IPAM.Config}}{{.Subnet}}|{{.IPRange}}|{{.Gateway}}{{println}}{{end}}' 2>/dev/null | grep -m1 '^[0-9.]*/')
+		subnet=\${plan%%|*}; rest=\${plan#*|}; range=\${rest%%|*}; gateway=\${rest#*|}
+		case "$subnet" in */*) ;; *) return 1 ;; esac
+		case "$range" in */*) ;; *) return 1 ;; esac
+		size=$(( 1 << (32 - \${subnet#*/}) ))
+		first=$(( $(traefik_ip_to_int "\${subnet%/*}") / size * size )); last=$(( first + size - 1 ))
+		rsize=$(( 1 << (32 - \${range#*/}) ))
+		rfirst=$(( $(traefik_ip_to_int "\${range%/*}") / rsize * rsize )); rlast=$(( rfirst + rsize - 1 ))
+		gw=-1; [ -n "$gateway" ] && gw=$(traefik_ip_to_int "$gateway")
+		value=$(( last - 1 ))
+		while [ "$value" -gt "$first" ] && [ "$tries" -lt ${MAX_RESERVED_ATTEMPTS} ]; do
+			if [ "$value" -ne "$gw" ] && { [ "$value" -lt "$rfirst" ] || [ "$value" -gt "$rlast" ]; }; then
+				tries=$(( tries + 1 ))
+				address=$(traefik_int_to_ip "$value")
+				if $SUDO_CMD docker network connect --ip "$address" ${TRAEFIK_NETWORK} dokploy-traefik; then
+					echo "Traefik attached at reserved address $address ✅"
+					return 0
+				fi
+			fi
+			value=$(( value - 1 ))
+		done
+		return 1
+	}
+	traefik_connect_reserved || $SUDO_CMD docker network connect ${TRAEFIK_NETWORK} dokploy-traefik
+`;
 
 const installNixpacks = () => `
 	if command_exists nixpacks; then
