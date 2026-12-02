@@ -126,6 +126,6 @@ export const readTraefikAddressCandidates = async (
  * mount problem), so trying further reserved addresses only extends downtime.
  */
 export const isHostStartFailure = (error: unknown) =>
-	/port is already allocated|bind: address already in use|bind source path/i.test(
+	/port is already allocated|failed to bind host port|bind: address already in use|bind source path/i.test(
 		error instanceof Error ? error.message : String(error),
 	);

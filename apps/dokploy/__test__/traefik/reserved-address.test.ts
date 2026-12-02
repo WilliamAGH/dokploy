@@ -52,18 +52,22 @@ const fakeDocker = ({
 			},
 		),
 		getContainer: () => ({
-			inspect: async () => ({
-				NetworkSettings: {
-					Networks: current
-						? {
-								"dokploy-network": {
-									IPAMConfig: { IPv4Address: current },
-									IPAddress: current,
-								},
-							}
-						: {},
-				},
-			}),
+			// The old container's endpoint is gone once it is removed, as on a real daemon.
+			inspect: async () => {
+				if (removed.includes(0)) throw new Error("No such container");
+				return {
+					NetworkSettings: {
+						Networks: current
+							? {
+									"dokploy-network": {
+										IPAMConfig: { IPv4Address: current },
+										IPAddress: current,
+									},
+								}
+							: {},
+					},
+				};
+			},
 			remove: async () => {
 				removed.push(created.length);
 			},
@@ -164,17 +168,26 @@ describe("initializeStandaloneTraefik network address", () => {
 		expect(attachedAddresses(fake.created)).toEqual(["10.0.1.253"]);
 	});
 
-	it("stops trying reserved addresses when a host port is taken", async () => {
-		const fake = fakeDocker({
-			ipam,
-			startError: "Bind for 0.0.0.0:80 failed: port is already allocated",
-		});
-		getRemoteDockerMock.mockResolvedValue(fake.docker);
+	it.each([
+		["a container", "Bind for 0.0.0.0:80 failed: port is already allocated"],
+		[
+			"another process",
+			"failed to set up container networking: driver failed programming external connectivity on endpoint dokploy-traefik (0123abcd): failed to bind host port 0.0.0.0:80/tcp: address already in use",
+		],
+	])(
+		"stops trying reserved addresses when %s holds a host port",
+		async (_holder, startError) => {
+			const fake = fakeDocker({ ipam, startError });
+			getRemoteDockerMock.mockResolvedValue(fake.docker);
 
-		await initializeStandaloneTraefik({ serverId: "server" });
+			await initializeStandaloneTraefik({ serverId: "server" });
 
-		expect(attachedAddresses(fake.created)).toEqual(["10.0.1.254", "dynamic"]);
-	});
+			expect(attachedAddresses(fake.created)).toEqual([
+				"10.0.1.254",
+				"dynamic",
+			]);
+		},
+	);
 
 	it("attaches dynamically on a network without a dynamic range", async () => {
 		const fake = fakeDocker({
