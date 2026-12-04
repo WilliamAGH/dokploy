@@ -15,13 +15,10 @@ permissions:
   contents: read
 
 env:
-  # registry.haiku.host is the canonical hostname for the self-hosted Nexus
-  # `docker-hosted` repository, and the reference the control plane already pulls.
-  REGISTRY: registry.haiku.host
-  IMAGE_NAME: registry.haiku.host/dokploy
+  # Image registry comes from the repository IMAGE_REGISTRY secret so public workflow files
+  # never embed private registry hostnames.
   # The monitoring image stays on ghcr because every Swarm node pulls it, and
-  # `docker-hosted` is forceBasicAuth with no anonymous member in the mirror
-  # group -- a Nexus reference would need a credential on all ~17 hosts.
+  # the private registry requires authentication.
   MONITORING_IMAGE_NAME: ghcr.io/williamagh/dokploy-monitoring
 
 jobs:
@@ -138,6 +135,9 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 160
+    env:
+      REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
+      IMAGE_NAME: ${{ secrets.IMAGE_REGISTRY }}/dokploy
     permissions:
       contents: read
       packages: write

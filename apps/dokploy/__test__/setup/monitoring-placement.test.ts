@@ -115,14 +115,14 @@ beforeEach(() => {
 
 const managerServer = {
 	serverId: "manager-server",
-	name: "haiku-manager",
+	name: "node-manager-host",
 	organizationId: "org-id",
 	metricsConfig: {},
 };
 
 const workerServer = {
 	serverId: "worker-server",
-	name: "haiku-worker",
+	name: "node-worker-host",
 	organizationId: "org-id",
 	metricsConfig: {},
 };
@@ -170,7 +170,7 @@ describe("monitoring placement", () => {
 	it("gives two org rows for one machine the same node-keyed service", async () => {
 		const otherOrgRow = {
 			serverId: "manager-server-other-org",
-			name: "haiku-manager",
+			name: "node-manager-host",
 			organizationId: "org-two",
 			metricsConfig: {},
 		};
@@ -227,7 +227,7 @@ describe("monitoring placement", () => {
 	it("leaves the control plane's own node to the built-in monitoring service", async () => {
 		const controlPlaneServer = {
 			serverId: "control-plane-server",
-			name: "haiku-0",
+			name: "node-control-plane-host",
 			organizationId: "org-id",
 			metricsConfig: {},
 		};
