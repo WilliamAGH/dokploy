@@ -1,4 +1,5 @@
 import { redactRcloneCredentials } from "@dokploy/server/utils/backups/redact";
+import { getS3Credentials } from "@dokploy/server/utils/backups/utils";
 import { describe, expect, it } from "vitest";
 
 describe("redactRcloneCredentials (#4621)", () => {
@@ -47,4 +48,37 @@ describe("redactRcloneCredentials (#4621)", () => {
 		expect(redacted).not.toContain("MYSECRET");
 		expect(redacted).toContain("[REDACTED]");
 	});
+
+	// getS3Credentials() writes shell-quote output: bare for plain values,
+	// backslash-escaped for special characters, quoted when it must be.
+	it.each([
+		[
+			"plain alphanumeric",
+			"AKIAIOSFODNN7EXAMPLE",
+			"wJalrXUtnFEMIK7MDENGbPxRfiCYEXAMPLEKEY",
+		],
+		["special characters", "AKIA+/=EXAMPLE", "se/cr+et=with space$and!bang"],
+		["single quote", "AKIA'EXAMPLE", "sec'ret\"x"],
+	])(
+		"redacts what getS3Credentials emits: %s",
+		(_label, accessKey, secretAccessKey) => {
+			const flags = getS3Credentials({
+				accessKey,
+				secretAccessKey,
+				region: "us-east-1",
+				endpoint: "https://s3.example.com",
+				provider: null,
+				additionalFlags: [],
+			} as never);
+			const redacted = redactRcloneCredentials(
+				`rclone rcat ${flags.join(" ")} ":s3:bucket/file.gz"`,
+			);
+			expect(redacted).not.toContain(accessKey);
+			expect(redacted).not.toContain(secretAccessKey);
+			expect(redacted).toContain('--s3-access-key-id="[REDACTED]"');
+			expect(redacted).toContain('--s3-secret-access-key="[REDACTED]"');
+			expect(redacted).toContain("--s3-region=us-east-1");
+			expect(redacted).toContain('":s3:bucket/file.gz"');
+		},
+	);
 });

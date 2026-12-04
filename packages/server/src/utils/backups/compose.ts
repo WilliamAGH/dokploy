@@ -9,6 +9,7 @@ import { findEnvironmentById } from "@dokploy/server/services/environment";
 import { findProjectById } from "@dokploy/server/services/project";
 import { sendDatabaseBackupNotifications } from "../notifications/database-backup";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
+import { logBackupFailure } from "./log-failure";
 import {
 	getBackupCommand,
 	getBackupTimestamp,
@@ -62,7 +63,7 @@ export const runComposeBackup = async (
 
 		await updateDeploymentStatus(deployment.deploymentId, "done");
 	} catch (error) {
-		console.log(error);
+		logBackupFailure(backup, error);
 		await sendDatabaseBackupNotifications({
 			applicationName: name,
 			projectName: project.name,
