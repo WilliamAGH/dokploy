@@ -138,14 +138,14 @@ export const settingsRouter = createTRPCRouter({
 			z
 				.object({
 					serverId: z.string().optional(),
-					dryRun: z.boolean().default(false),
+					dryRun: z.boolean().default(true),
 					hosts: z.array(z.string().min(1)).optional(),
 				})
 				.optional(),
 		)
 		.mutation(async ({ input, ctx }) => {
 			const serverId = input?.serverId;
-			const dryRun = input?.dryRun ?? false;
+			const dryRun = input?.dryRun ?? true;
 			const hosts = input?.hosts;
 
 			if (IS_CLOUD && !serverId) {
@@ -194,9 +194,10 @@ export const settingsRouter = createTRPCRouter({
 				resourceName: "prune-traefik-acme",
 			});
 
-			// Defer stopping the control-plane Traefik until after this response flushes.
+			// Stopping the control-plane Traefik waits until this response flushes, so
+			// no restart has happened yet; the caller reads `restarted: false`.
 			const timer = setTimeout(() => {
-				void pruneTraefikAcme({ hosts }).catch((err) => {
+				void pruneTraefikAcme({ hosts, dryRun: false }).catch((err) => {
 					console.error("pruneTraefikAcme background:", err);
 				});
 			}, 250);
@@ -205,7 +206,7 @@ export const settingsRouter = createTRPCRouter({
 			return {
 				...preview,
 				dryRun: false,
-				restarted: true,
+				restarted: false,
 				scheduled: true,
 			};
 		}),

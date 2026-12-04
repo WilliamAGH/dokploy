@@ -2,14 +2,9 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { domainToASCII } from "node:url";
-import { scheduledJobs, scheduleJob } from "node-schedule";
 import { parse } from "yaml";
-import {
-	IS_CLOUD,
-	paths,
-	TRAEFIK_CONTAINER_NAME_FILTER,
-} from "../../constants";
-import { findServerById, getAllServers } from "../../services/server";
+import { paths, TRAEFIK_CONTAINER_NAME_FILTER } from "../../constants";
+import { findServerById } from "../../services/server";
 import {
 	getDockerResourceType,
 	reconnectServicesToTraefik,
@@ -83,15 +78,10 @@ type AcmeStoreFile = Record<
 
 const DEFAULT_ACME_RESOLVER = "letsencrypt";
 const DEFAULT_ACME_STORAGE_PATH = "/etc/dokploy/traefik/dynamic/acme.json";
-const PRUNE_DEBOUNCE_MS = 15_000;
 const SWARM_WAIT_TIMEOUT_MS = 30_000;
 const SWARM_WAIT_POLL_MS = 500;
 
 const hostLocks = new Map<string, Promise<unknown>>();
-const pendingDebounces = new Map<
-	string,
-	{ timer: ReturnType<typeof setTimeout>; hosts: Set<string> }
->();
 
 const shellLiteral = (value: string) => `'${value.replaceAll("'", `'"'"'`)}'`;
 
@@ -530,83 +520,5 @@ export const pruneTraefikAcme = async (
 			await withTraefikStopped(serverId, () => evaluate(true)),
 			true,
 		);
-	});
-};
-
-export const scheduleTraefikAcmePrune = (
-	serverId: string | null | undefined,
-	hosts?: string[],
-	debounceMs: number = PRUNE_DEBOUNCE_MS,
-): void => {
-	const normalizedServerId = serverId ?? undefined;
-	const key = normalizedServerId ?? "local";
-	const existing = pendingDebounces.get(key);
-	const hostSet = existing?.hosts ?? new Set<string>();
-	for (const host of hosts ?? []) {
-		const normalized = normalizeHost(host);
-		if (normalized) hostSet.add(normalized);
-	}
-	if (existing) clearTimeout(existing.timer);
-	const timer = setTimeout(() => {
-		pendingDebounces.delete(key);
-		void pruneTraefikAcme({
-			serverId: normalizedServerId,
-			hosts: hostSet.size > 0 ? Array.from(hostSet) : undefined,
-		}).catch((error) => {
-			console.error(
-				`[Traefik ACME] Background prune failed for ${key}:`,
-				error,
-			);
-		});
-	}, debounceMs);
-	timer.unref?.();
-	pendingDebounces.set(key, { timer, hosts: hostSet });
-};
-
-export const pruneTraefikAcmeAllServers = async (): Promise<void> => {
-	const seenHosts = new Set<string>();
-	const runTarget = async (
-		label: string,
-		serverId?: string,
-	): Promise<boolean> => {
-		try {
-			await pruneTraefikAcme({ serverId });
-			return true;
-		} catch (error) {
-			console.error(
-				`[Traefik ACME] Scheduled prune failed for ${label}:`,
-				error,
-			);
-			return false;
-		}
-	};
-	if (!IS_CLOUD) await runTarget("control plane");
-	for (const server of await getAllServers()) {
-		if (
-			server.serverStatus !== "active" ||
-			server.serverType !== "deploy" ||
-			!server.sshKeyId
-		) {
-			continue;
-		}
-		const hostKey = server.ipAddress || server.serverId;
-		if (seenHosts.has(hostKey)) continue;
-		if (
-			await runTarget(
-				`server ${server.name} (${server.serverId})`,
-				server.serverId,
-			)
-		) {
-			seenHosts.add(hostKey);
-		}
-	}
-};
-
-export const initTraefikAcmePruneCron = (): void => {
-	if (scheduledJobs["traefik-acme-prune"]) return;
-	scheduleJob("traefik-acme-prune", "15 4 * * *", () => {
-		void pruneTraefikAcmeAllServers().catch((error) => {
-			console.error("[Traefik ACME] Scheduled prune failed:", error);
-		});
 	});
 };
