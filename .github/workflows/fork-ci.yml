@@ -138,6 +138,7 @@ jobs:
     env:
       REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
       IMAGE_NAME: ${{ secrets.IMAGE_REGISTRY }}/dokploy
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
     permissions:
       contents: read
       packages: write
@@ -161,6 +162,9 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify Nexus registry configuration
+        run: : "${REGISTRY:?set the IMAGE_REGISTRY secret}"
 
       - name: Log in to Nexus container registry
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
