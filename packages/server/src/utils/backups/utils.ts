@@ -4,6 +4,7 @@ import type { Destination } from "@dokploy/server/services/destination";
 import { scheduledJobs, scheduleJob } from "node-schedule";
 import { quote } from "shell-quote";
 import { keepLatestNBackups } from ".";
+import { BackupExecutionError } from "./failure";
 import { runComposeBackup } from "./compose";
 import { runLibsqlBackup } from "./libsql";
 import { runMariadbBackup } from "./mariadb";
@@ -12,42 +13,51 @@ import { runMySqlBackup } from "./mysql";
 import { runPostgresBackup } from "./postgres";
 import { runWebServerBackup } from "./web-server";
 
+const runScheduledBackup = async (backup: BackupSchedule) => {
+	const { databaseType, postgres, mysql, mongo, mariadb, libsql, compose } =
+		backup;
+	if (backup.backupType === "database") {
+		if (databaseType === "postgres" && postgres) {
+			await runPostgresBackup(postgres, backup);
+			await keepLatestNBackups(backup, postgres.serverId);
+		} else if (databaseType === "mysql" && mysql) {
+			await runMySqlBackup(mysql, backup);
+			await keepLatestNBackups(backup, mysql.serverId);
+		} else if (databaseType === "mongo" && mongo) {
+			await runMongoBackup(mongo, backup);
+			await keepLatestNBackups(backup, mongo.serverId);
+		} else if (databaseType === "mariadb" && mariadb) {
+			await runMariadbBackup(mariadb, backup);
+			await keepLatestNBackups(backup, mariadb.serverId);
+		} else if (databaseType === "libsql" && libsql) {
+			await runLibsqlBackup(libsql, backup);
+			await keepLatestNBackups(backup, libsql.serverId);
+		} else if (databaseType === "web-server") {
+			await runWebServerBackup(backup);
+			await keepLatestNBackups(backup);
+		}
+	} else if (backup.backupType === "compose" && compose) {
+		await runComposeBackup(compose, backup);
+		await keepLatestNBackups(backup, compose.serverId);
+	}
+};
+
 export const scheduleBackup = (backup: BackupSchedule) => {
-	const {
-		schedule,
-		backupId,
-		databaseType,
-		postgres,
-		mysql,
-		mongo,
-		mariadb,
-		libsql,
-		compose,
-	} = backup;
-	scheduleJob(backupId, schedule, async () => {
-		if (backup.backupType === "database") {
-			if (databaseType === "postgres" && postgres) {
-				await runPostgresBackup(postgres, backup);
-				await keepLatestNBackups(backup, postgres.serverId);
-			} else if (databaseType === "mysql" && mysql) {
-				await runMySqlBackup(mysql, backup);
-				await keepLatestNBackups(backup, mysql.serverId);
-			} else if (databaseType === "mongo" && mongo) {
-				await runMongoBackup(mongo, backup);
-				await keepLatestNBackups(backup, mongo.serverId);
-			} else if (databaseType === "mariadb" && mariadb) {
-				await runMariadbBackup(mariadb, backup);
-				await keepLatestNBackups(backup, mariadb.serverId);
-			} else if (databaseType === "libsql" && libsql) {
-				await runLibsqlBackup(libsql, backup);
-				await keepLatestNBackups(backup, libsql.serverId);
-			} else if (databaseType === "web-server") {
-				await runWebServerBackup(backup);
-				await keepLatestNBackups(backup);
+	scheduleJob(backup.backupId, backup.schedule, async () => {
+		try {
+			await runScheduledBackup(backup);
+		} catch (error) {
+			// A BackupExecutionError was already logged by its runner.
+			if (!(error instanceof BackupExecutionError)) {
+				logger.error(
+					{
+						backupId: backup.backupId,
+						errorName: error instanceof Error ? error.name : typeof error,
+						errorMessage: error instanceof Error ? error.message : undefined,
+					},
+					"Scheduled backup failed",
+				);
 			}
-		} else if (backup.backupType === "compose" && compose) {
-			await runComposeBackup(compose, backup);
-			await keepLatestNBackups(backup, compose.serverId);
 		}
 	});
 };
@@ -67,12 +77,22 @@ export const normalizeS3Path = (prefix: string) => {
 	return normalizedPrefix ? `${normalizedPrefix}/` : "";
 };
 
-export const getS3Credentials = (destination: Destination) => {
-	const { accessKey, secretAccessKey, region, endpoint, provider } =
-		destination;
+// rclone reads these backend options from its environment, so the credentials
+// never appear in an argument list that rclone, `ps`, or an error could echo.
+export const withS3Credentials = (
+	destination: Pick<Destination, "accessKey" | "secretAccessKey">,
+	script: string,
+) =>
+	`export RCLONE_S3_ACCESS_KEY_ID=${quote([destination.accessKey])} RCLONE_S3_SECRET_ACCESS_KEY=${quote([destination.secretAccessKey])};\n${script}`;
+
+export const getS3Flags = (
+	destination: Pick<
+		Destination,
+		"region" | "endpoint" | "provider" | "additionalFlags"
+	>,
+) => {
+	const { region, endpoint, provider } = destination;
 	const rcloneFlags = [
-		`--s3-access-key-id=${quote([accessKey])}`,
-		`--s3-secret-access-key=${quote([secretAccessKey])}`,
 		`--s3-region=${quote([region])}`,
 		`--s3-endpoint=${quote([endpoint])}`,
 		"--s3-no-check-bucket",
@@ -258,10 +278,11 @@ export const generateBackupCommand = (backup: BackupSchedule) => {
 
 export const getBackupCommand = (
 	backup: BackupSchedule,
-	rcloneFlags: string[],
+	destination: Destination,
 	rcloneDestination: string,
 	logPath: string,
 ) => {
+	const rcloneFlags = getS3Flags(destination);
 	const containerSearch = getContainerSearchCommand(backup);
 	const backupCommand = generateBackupCommand(backup);
 	const rcloneCommand = `rclone rcat ${rcloneFlags.join(" ")} "${rcloneDestination}"`;
@@ -275,7 +296,11 @@ export const getBackupCommand = (
 		`Executing backup command: ${backup.databaseType} ${backup.backupType}`,
 	);
 
-	return `
+	// The dump and rclone output stays out of the deployment log: it is the
+	// child's own text, so the log gets only the exit code.
+	return withS3Credentials(
+		destination,
+		`
 	set -eo pipefail;
 	echo "[$(date)] Starting backup process..." >> ${logPath};
 	echo "[$(date)] Executing backup command..." >> ${logPath};
@@ -289,14 +314,15 @@ export const getBackupCommand = (
 	echo "[$(date)] Container Up: $CONTAINER_ID" >> ${logPath};
 	echo "[$(date)] Starting backup and upload to S3..." >> ${logPath};
 
-	UPLOAD_OUTPUT=$({ ${backupCommand} | ${rcloneCommand}; } 2>&1 >/dev/null) || {
-		echo "[$(date)] ❌ Error: Backup failed" >> ${logPath};
-		echo "Error: $UPLOAD_OUTPUT" >> ${logPath};
+	{ ${backupCommand} | ${rcloneCommand}; } >/dev/null 2>&1 || {
+		BACKUP_STATUS=$?;
+		echo "[$(date)] ❌ Error: Backup failed (exit code $BACKUP_STATUS)" >> ${logPath};
 		${rcloneDeleteCommand} >/dev/null 2>&1 || true;
-		exit 1;
+		exit $BACKUP_STATUS;
 	};
 
 	echo "[$(date)] ✅ Backup uploaded to S3 successfully" >> ${logPath};
 	echo "Backup done ✅" >> ${logPath};
-	`;
+	`,
+	);
 };

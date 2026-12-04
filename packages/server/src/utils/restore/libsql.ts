@@ -3,7 +3,12 @@ import type { Destination } from "@dokploy/server/services/destination";
 import type { Libsql } from "@dokploy/server/services/libsql";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import { getS3Credentials, getServiceContainerCommand } from "../backups/utils";
+import {
+	getS3Flags,
+	getServiceContainerCommand,
+	withS3Credentials,
+} from "../backups/utils";
+import { toBackupExecutionError } from "../backups/failure";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
 
 export const restoreLibsqlBackup = async (
@@ -15,7 +20,7 @@ export const restoreLibsqlBackup = async (
 	try {
 		const { appName, serverId } = libsql;
 
-		const rcloneFlags = getS3Credentials(destination);
+		const rcloneFlags = getS3Flags(destination);
 		const bucketPath = `:s3:${destination.bucket}`;
 
 		const backupPath = `${bucketPath}/${backupInput.backupFile}`;
@@ -31,18 +36,15 @@ export const restoreLibsqlBackup = async (
 		emit(`Restoring libsql from ${backupInput.backupFile}`);
 
 		if (serverId) {
-			await execAsyncRemote(serverId, command);
+			await execAsyncRemote(serverId, withS3Credentials(destination, command));
 		} else {
-			await execAsync(command);
+			await execAsync(withS3Credentials(destination, command));
 		}
 
 		emit("Restore completed successfully!");
 	} catch (error) {
-		emit(
-			`Error: ${
-				error instanceof Error ? error.message : "Error restoring libsql backup"
-			}`,
-		);
-		throw error;
+		const failure = toBackupExecutionError("Restore", error);
+		emit(`Error: ${failure.message}`);
+		throw failure;
 	}
 };

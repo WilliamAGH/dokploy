@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { domainToASCII } from "node:url";
 import { parse } from "yaml";
+import { z } from "zod";
 import { paths, TRAEFIK_CONTAINER_NAME_FILTER } from "../../constants";
 import { findServerById } from "../../services/server";
 import {
@@ -17,31 +18,41 @@ import {
 } from "../process/execAsync";
 import type { MainTraefikConfig } from "./types";
 
-export interface PrunedAcmeEntry {
-	resolver: string;
-	main: string;
-	sans: string[];
-	storagePath: string;
-}
+export const prunedAcmeEntrySchema = z.object({
+	resolver: z.string(),
+	main: z.string(),
+	sans: z.array(z.string()),
+	storagePath: z.string(),
+});
 
-export interface TraefikAcmeStorageResult {
-	storagePath: string;
-	total: number;
-	kept: number;
-	pruned: PrunedAcmeEntry[];
-}
+export const traefikAcmeStorageResultSchema = z.object({
+	storagePath: z.string(),
+	sizeBytes: z.number().int().nonnegative(),
+	total: z.number().int().nonnegative(),
+	kept: z.number().int().nonnegative(),
+	pruned: z.array(prunedAcmeEntrySchema),
+});
 
-export interface PruneTraefikAcmeResult {
-	dryRun: boolean;
-	restarted: boolean;
-	scheduled: boolean;
-	total: number;
-	kept: number;
-	pruned: PrunedAcmeEntry[];
-	storages: TraefikAcmeStorageResult[];
-}
+export const pruneTraefikAcmeResultSchema = z.object({
+	dryRun: z.boolean(),
+	restarted: z.boolean(),
+	scheduled: z.boolean(),
+	total: z.number().int().nonnegative(),
+	kept: z.number().int().nonnegative(),
+	pruned: z.array(prunedAcmeEntrySchema),
+	storages: z.array(traefikAcmeStorageResultSchema),
+});
 
-export interface AcmePrunePlan extends TraefikAcmeStorageResult {
+export type PrunedAcmeEntry = z.infer<typeof prunedAcmeEntrySchema>;
+export type TraefikAcmeStorageResult = z.infer<
+	typeof traefikAcmeStorageResultSchema
+>;
+export type PruneTraefikAcmeResult = z.infer<
+	typeof pruneTraefikAcmeResultSchema
+>;
+
+export interface AcmePrunePlan
+	extends Omit<TraefikAcmeStorageResult, "sizeBytes"> {
 	nextJson: string;
 }
 
@@ -472,8 +483,10 @@ export const pruneTraefikAcme = async (
 		);
 		const mappings = discoverAcmeStorages(traefikConfig);
 
-		const evaluate = async (apply: boolean): Promise<AcmePrunePlan[]> => {
-			const plans: AcmePrunePlan[] = [];
+		const evaluate = async (
+			apply: boolean,
+		): Promise<Array<AcmePrunePlan & { sizeBytes: number }>> => {
+			const plans: Array<AcmePrunePlan & { sizeBytes: number }> = [];
 			for (const mapping of mappings) {
 				const rawAcme = await readHostFile(mapping.storagePath, serverId);
 				if (!rawAcme?.trim()) continue;
@@ -489,12 +502,12 @@ export const pruneTraefikAcme = async (
 						serverId,
 					);
 				}
-				plans.push(plan);
+				plans.push({ ...plan, sizeBytes: Buffer.byteLength(rawAcme) });
 			}
 			return plans;
 		};
 		const toResult = (
-			plans: AcmePrunePlan[],
+			plans: Array<AcmePrunePlan & { sizeBytes: number }>,
 			restarted: boolean,
 		): PruneTraefikAcmeResult => ({
 			dryRun,
@@ -503,12 +516,15 @@ export const pruneTraefikAcme = async (
 			total: plans.reduce((sum, p) => sum + p.total, 0),
 			kept: plans.reduce((sum, p) => sum + p.kept, 0),
 			pruned: plans.flatMap((p) => p.pruned),
-			storages: plans.map(({ storagePath, total, kept, pruned }) => ({
-				storagePath,
-				total,
-				kept,
-				pruned,
-			})),
+			storages: plans.map(
+				({ storagePath, sizeBytes, total, kept, pruned }) => ({
+					storagePath,
+					sizeBytes,
+					total,
+					kept,
+					pruned,
+				}),
+			),
 		});
 
 		const initialPlans = await evaluate(false);

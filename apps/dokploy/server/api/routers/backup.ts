@@ -31,9 +31,11 @@ import {
 import { findDestinationById } from "@dokploy/server/services/destination";
 import { checkServicePermissionAndAccess } from "@dokploy/server/services/permission";
 import { runComposeBackup } from "@dokploy/server/utils/backups/compose";
+import { toBackupExecutionError } from "@dokploy/server/utils/backups/failure";
 import {
-	getS3Credentials,
+	getS3Flags,
 	normalizeS3Path,
+	withS3Credentials,
 } from "@dokploy/server/utils/backups/utils";
 import {
 	execAsync,
@@ -497,7 +499,7 @@ export const backupRouter = createTRPCRouter({
 						});
 					}
 				}
-				const rcloneFlags = getS3Credentials(destination);
+				const rcloneFlags = getS3Flags(destination);
 				const bucketPath = `:s3:${destination.bucket}`;
 
 				const lastSlashIndex = input.search.lastIndexOf("/");
@@ -511,7 +513,10 @@ export const backupRouter = createTRPCRouter({
 						: input.search;
 
 				const searchPath = baseDir ? `${bucketPath}/${baseDir}` : bucketPath;
-				const listCommand = `rclone lsjson ${rcloneFlags.join(" ")} ${quote([searchPath])} --no-mimetype --no-modtime 2>/dev/null`;
+				const listCommand = withS3Credentials(
+					destination,
+					`rclone lsjson ${rcloneFlags.join(" ")} ${quote([searchPath])} --no-mimetype --no-modtime 2>/dev/null`,
+				);
 
 				let stdout = "";
 
@@ -526,9 +531,7 @@ export const backupRouter = createTRPCRouter({
 				let files: RcloneFile[] = [];
 				try {
 					files = JSON.parse(stdout) as RcloneFile[];
-				} catch (error) {
-					console.error("Error parsing JSON response:", error);
-					console.error("Raw stdout:", stdout);
+				} catch {
 					throw new Error("Failed to parse backup files list");
 				}
 
@@ -551,14 +554,13 @@ export const backupRouter = createTRPCRouter({
 
 				return results.slice(0, 100);
 			} catch (error) {
-				console.error("Error in listBackupFiles:", error);
+				if (error instanceof TRPCError) throw error;
+				const failure = toBackupExecutionError("Listing backup files", error);
+				console.error("Error in listBackupFiles:", failure.message);
 				throw new TRPCError({
 					code: "BAD_REQUEST",
-					message:
-						error instanceof Error
-							? error.message
-							: "Error listing backup files",
-					cause: error,
+					message: failure.message,
+					cause: failure,
 				});
 			}
 		}),

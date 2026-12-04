@@ -15,8 +15,13 @@ import {
 import { findDestinationById } from "@dokploy/server/services/destination";
 import { sendDokployBackupNotifications } from "../notifications/dokploy-backup";
 import { execAsync } from "../process/execAsync";
-import { redactRcloneCredentials } from "./redact";
-import { getBackupTimestamp, getS3Credentials, normalizeS3Path } from "./utils";
+import { toBackupExecutionError } from "./failure";
+import {
+	getBackupTimestamp,
+	getS3Flags,
+	normalizeS3Path,
+	withS3Credentials,
+} from "./utils";
 
 function formatBytes(bytes?: number) {
 	if (bytes === undefined) return "Unknown size";
@@ -41,7 +46,7 @@ export const runWebServerBackup = async (backup: BackupSchedule) => {
 	let computedBackupSize: number | undefined;
 	try {
 		const destination = await findDestinationById(backup.destinationId);
-		const rcloneFlags = getS3Credentials(destination);
+		const rcloneFlags = getS3Flags(destination);
 		const timestamp = getBackupTimestamp();
 		const { BASE_PATH } = paths();
 		const tempDir = await mkdtemp(join(tmpdir(), "dokploy-backup-"));
@@ -116,7 +121,7 @@ export const runWebServerBackup = async (backup: BackupSchedule) => {
 
 			const uploadCommand = `rclone copyto ${rcloneFlags.join(" ")} "${zipPath}" "${s3Path}"`;
 			writeStream.write("Running command to upload backup to S3\n");
-			await execAsync(uploadCommand);
+			await execAsync(withS3Credentials(destination, uploadCommand));
 			writeStream.write("Uploaded backup to S3 ✅\n");
 			writeStream.end();
 			await sendDokployBackupNotifications({
@@ -131,24 +136,22 @@ export const runWebServerBackup = async (backup: BackupSchedule) => {
 			} catch (cleanupError) {
 				console.error(
 					"Cleanup error:",
-					redactRcloneCredentials(String(cleanupError)),
+					cleanupError instanceof Error ? cleanupError.message : "unknown",
 				);
 			}
 		}
 	} catch (error) {
-		const safeErrorMessage = redactRcloneCredentials(
-			error instanceof Error ? error.message : String(error),
-		);
-		console.error("Backup error:", redactRcloneCredentials(String(error)));
+		const failure = toBackupExecutionError("Web server backup", error);
+		console.error("Backup error:", failure.message);
 		writeStream.write("Backup error❌\n");
-		writeStream.write(`${safeErrorMessage}\n`);
+		writeStream.write(`${failure.message}\n`);
 		writeStream.end();
 		await sendDokployBackupNotifications({
 			type: "error",
-			errorMessage: safeErrorMessage || "Error message not provided",
+			errorMessage: failure.message,
 			backupSize: formatBytes(computedBackupSize),
 		});
 		await updateDeploymentStatus(deployment.deploymentId, "error");
-		throw error;
+		throw failure;
 	}
 };

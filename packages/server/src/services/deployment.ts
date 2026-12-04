@@ -33,13 +33,15 @@ import {
 } from "./application";
 import { findBackupById } from "./backup";
 import { type Compose, findComposeById, updateCompose } from "./compose";
+import { findEnvironmentById } from "./environment";
 import {
 	findPreviewDeploymentById,
 	type PreviewDeployment,
 	updatePreviewDeployment,
 } from "./preview-deployment";
 import { removeRollbackById } from "./rollbacks";
-import { findScheduleById } from "./schedule";
+import { findProjectById } from "./project";
+import { findScheduleById, findScheduleOrganizationId } from "./schedule";
 import { findServerById, type Server } from "./server";
 import { findVolumeBackupById } from "./volume-backups";
 
@@ -1153,4 +1155,118 @@ export const clearOldDeployments = async (
 	} else {
 		await execAsync(command);
 	}
+};
+
+export interface DeploymentLogLocation {
+	/** Null for a log that belongs to the installation rather than one organization. */
+	organizationId: string | null;
+	/** The server holding the log file; null when it is on the Dokploy host. */
+	serverId: string | null;
+	logPath: string;
+}
+
+const organizationOfEnvironment = async (environmentId: string) => {
+	const environment = await findEnvironmentById(environmentId);
+	return (await findProjectById(environment.projectId)).organizationId;
+};
+
+/**
+ * Resolves who owns a deployment's log, and where the file is, from the record
+ * alone. Every deployment kind must resolve to an owner; one that cannot is
+ * refused, so a new kind is denied until its owner is added here.
+ */
+export const findDeploymentLogLocation = async (
+	deploymentId: string,
+): Promise<DeploymentLogLocation> => {
+	const deployment = await findDeploymentById(deploymentId);
+	const { logPath } = deployment;
+	if (!logPath) {
+		throw new TRPCError({
+			code: "NOT_FOUND",
+			message: "Deployment has no log",
+		});
+	}
+
+	if (deployment.applicationId) {
+		const application = await findApplicationById(deployment.applicationId);
+		return {
+			organizationId: application.environment.project.organizationId,
+			serverId: deployment.buildServerId || application.serverId,
+			logPath,
+		};
+	}
+	if (deployment.composeId) {
+		const composeService = await findComposeById(deployment.composeId);
+		return {
+			organizationId: composeService.environment.project.organizationId,
+			serverId: composeService.serverId,
+			logPath,
+		};
+	}
+	if (deployment.previewDeploymentId) {
+		const preview = await findPreviewDeploymentById(
+			deployment.previewDeploymentId,
+		);
+		const application = await findApplicationById(preview.applicationId);
+		return {
+			organizationId: application.environment.project.organizationId,
+			serverId: application.serverId,
+			logPath,
+		};
+	}
+	if (deployment.volumeBackupId) {
+		const volumeBackup = await findVolumeBackupById(deployment.volumeBackupId);
+		return {
+			organizationId:
+				volumeBackup[volumeBackup.serviceType]?.environment.project
+					.organizationId ?? null,
+			serverId:
+				volumeBackup.application?.serverId ||
+				volumeBackup.compose?.serverId ||
+				null,
+			logPath,
+		};
+	}
+	if (deployment.backupId) {
+		const backup = await findBackupById(deployment.backupId);
+		const service =
+			backup.postgres ||
+			backup.mysql ||
+			backup.mariadb ||
+			backup.mongo ||
+			backup.libsql ||
+			backup.compose;
+		return {
+			organizationId: service
+				? await organizationOfEnvironment(service.environmentId)
+				: null,
+			serverId: service?.serverId ?? null,
+			logPath,
+		};
+	}
+	if (deployment.scheduleId) {
+		const schedule = await findScheduleById(deployment.scheduleId);
+		return {
+			organizationId:
+				(await findScheduleOrganizationId(deployment.scheduleId)) ?? null,
+			serverId:
+				schedule.application?.serverId ||
+				schedule.compose?.serverId ||
+				schedule.server?.serverId ||
+				null,
+			logPath,
+		};
+	}
+	if (deployment.serverId) {
+		const targetServer = await findServerById(deployment.serverId);
+		return {
+			organizationId: targetServer.organizationId,
+			serverId: null,
+			logPath,
+		};
+	}
+	throw new TRPCError({
+		code: "NOT_FOUND",
+		message: "Deployment owner not found",
+	});
 };

@@ -95,6 +95,24 @@ async function generateOpenAPI() {
 			},
 		};
 
+		// trpc-openapi marks protected operations with a scheme named
+		// "Authorization", which the document never declares; the declared scheme
+		// is apiKey.
+		for (const pathItem of Object.values(openApiDocument.paths ?? {})) {
+			for (const operation of Object.values(pathItem ?? {})) {
+				if (
+					operation &&
+					typeof operation === "object" &&
+					"security" in operation
+				) {
+					operation.security = operation.security?.map(
+						({ Authorization, ...rest }: Record<string, string[]>) =>
+							Authorization ? { ...rest, apiKey: Authorization } : rest,
+					);
+				}
+			}
+		}
+
 		// Apply global security
 		openApiDocument.security = [
 			{

@@ -3,7 +3,8 @@ import type { Destination } from "@dokploy/server/services/destination";
 import type { Postgres } from "@dokploy/server/services/postgres";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import { getS3Credentials } from "../backups/utils";
+import { getS3Flags, withS3Credentials } from "../backups/utils";
+import { toBackupExecutionError } from "../backups/failure";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
 import { getRestoreCommand } from "./utils";
 
@@ -16,7 +17,7 @@ export const restorePostgresBackup = async (
 	try {
 		const { appName, databaseUser, serverId } = postgres;
 
-		const rcloneFlags = getS3Credentials(destination);
+		const rcloneFlags = getS3Flags(destination);
 		const bucketPath = `:s3:${destination.bucket}`;
 
 		const backupPath = `${bucketPath}/${backupInput.backupFile}`;
@@ -40,20 +41,15 @@ export const restorePostgresBackup = async (
 		);
 
 		if (serverId) {
-			await execAsyncRemote(serverId, command);
+			await execAsyncRemote(serverId, withS3Credentials(destination, command));
 		} else {
-			await execAsync(command);
+			await execAsync(withS3Credentials(destination, command));
 		}
 
 		emit("Restore completed successfully!");
 	} catch (error) {
-		emit(
-			`Error: ${
-				error instanceof Error
-					? error.message
-					: "Error restoring postgres backup"
-			}`,
-		);
-		throw error;
+		const failure = toBackupExecutionError("Restore", error);
+		emit(`Error: ${failure.message}`);
+		throw failure;
 	}
 };

@@ -3,7 +3,8 @@ import type { Compose } from "@dokploy/server/services/compose";
 import type { Destination } from "@dokploy/server/services/destination";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import { getS3Credentials } from "../backups/utils";
+import { getS3Flags, withS3Credentials } from "../backups/utils";
+import { toBackupExecutionError } from "../backups/failure";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
 import { getRestoreCommand } from "./utils";
 
@@ -24,7 +25,7 @@ export const restoreComposeBackup = async (
 		}
 		const { serverId, appName, composeType } = compose;
 
-		const rcloneFlags = getS3Credentials(destination);
+		const rcloneFlags = getS3Flags(destination);
 		const bucketPath = `:s3:${destination.bucket}`;
 		const backupPath = `${bucketPath}/${backupInput.backupFile}`;
 		let rcloneCommand = `rclone cat ${rcloneFlags.join(" ")} ${quote([backupPath])} | gunzip`;
@@ -83,21 +84,18 @@ export const restoreComposeBackup = async (
 		);
 
 		if (serverId) {
-			await execAsyncRemote(serverId, restoreCommand);
+			await execAsyncRemote(
+				serverId,
+				withS3Credentials(destination, restoreCommand),
+			);
 		} else {
-			await execAsync(restoreCommand);
+			await execAsync(withS3Credentials(destination, restoreCommand));
 		}
 
 		emit("Restore completed successfully!");
 	} catch (error) {
-		console.error(error);
-		emit(
-			`Error: ${
-				error instanceof Error ? error.message : "Error restoring mongo backup"
-			}`,
-		);
-		throw new Error(
-			error instanceof Error ? error.message : "Error restoring mongo backup",
-		);
+		const failure = toBackupExecutionError("Restore", error);
+		emit(`Error: ${failure.message}`);
+		throw failure;
 	}
 };

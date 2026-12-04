@@ -1,6 +1,12 @@
 import { spawn } from "node:child_process";
 import type http from "node:http";
-import { findServerById, IS_CLOUD, validateRequest } from "@dokploy/server";
+import {
+	findDeploymentLogLocation,
+	findServerById,
+	IS_CLOUD,
+	isInstallationOwner,
+	validateRequest,
+} from "@dokploy/server";
 import { encodeBase64 } from "@dokploy/server/utils/docker/utils";
 import { readValidDirectory } from "@dokploy/server/wss/utils";
 import { Client } from "ssh2";
@@ -29,25 +35,42 @@ export const setupDeploymentLogsWebSocketServer = (
 
 	wssTerm.on("connection", async (ws, req) => {
 		const url = new URL(req.url || "", `http://${req.headers.host}`);
-		const logPath = url.searchParams.get("logPath");
-		const serverId = url.searchParams.get("serverId");
+		const deploymentId = url.searchParams.get("deploymentId");
 		const { user, session } = await validateRequest(req);
 
 		// Generate unique connection ID for tracking
 		const connectionId = `deployment-logs-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-		if (!logPath) {
-			console.log(`[${connectionId}] logPath no provided`);
-			ws.close(4000, "logPath no provided");
+		if (!user || !session) {
+			ws.close();
+			return;
+		}
+		if (!deploymentId) {
+			console.log(`[${connectionId}] deploymentId not provided`);
+			ws.close(4000, "deploymentId not provided");
+			return;
+		}
+
+		// The owning record decides the file and the server; nothing in the URL
+		// but the deployment id is trusted.
+		let location: Awaited<ReturnType<typeof findDeploymentLogLocation>>;
+		try {
+			location = await findDeploymentLogLocation(deploymentId);
+		} catch {
+			ws.close(4004, "Deployment not found");
+			return;
+		}
+		const { logPath, serverId } = location;
+		const authorized =
+			location.organizationId === null
+				? await isInstallationOwner(user.id)
+				: location.organizationId === session.activeOrganizationId;
+		if (!authorized) {
+			ws.close(4003, "Not authorized for this deployment");
 			return;
 		}
 
 		if (!readValidDirectory(logPath, serverId)) {
 			ws.close(4000, "Invalid log path");
-			return;
-		}
-
-		if (!user || !session) {
-			ws.close();
 			return;
 		}
 

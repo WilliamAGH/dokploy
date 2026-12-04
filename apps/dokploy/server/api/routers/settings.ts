@@ -21,6 +21,7 @@ import {
 	getUpdateData,
 	getWebServerSettings,
 	IS_CLOUD,
+	isInstallationOwner,
 	type MainTraefikConfig,
 	parseRawConfig,
 	paths,
@@ -52,6 +53,7 @@ import {
 } from "@dokploy/server";
 import { db } from "@dokploy/server/db";
 import { checkPermission } from "@dokploy/server/services/permission";
+import { pruneTraefikAcmeResultSchema } from "@dokploy/server/utils/traefik/acme";
 import { generateOpenApiDocument } from "@dokploy/trpc-openapi";
 import { TRPCError } from "@trpc/server";
 import { eq, sql } from "drizzle-orm";
@@ -84,6 +86,37 @@ import {
 	protectedProcedure,
 	publicProcedure,
 } from "../trpc";
+
+// The local Traefik and its acme.json serve every organization, so an
+// organization admin may act only on a server their own organization owns.
+const authorizeIngressCertificateAccess = async (
+	ctx: { session: { activeOrganizationId: string }; user: { id: string } },
+	serverId: string | undefined,
+) => {
+	if (serverId) {
+		const server = await findServerById(serverId);
+		if (server.organizationId !== ctx.session.activeOrganizationId) {
+			throw new TRPCError({
+				code: "UNAUTHORIZED",
+				message: "You are not authorized to access this server",
+			});
+		}
+		return;
+	}
+	if (IS_CLOUD) {
+		throw new TRPCError({
+			code: "UNAUTHORIZED",
+			message: "You are not authorized to prune local Traefik ACME storage",
+		});
+	}
+	if (!(await isInstallationOwner(ctx.user.id))) {
+		throw new TRPCError({
+			code: "FORBIDDEN",
+			message:
+				"Only the installation owner can manage the shared ingress certificate store",
+		});
+	}
+};
 
 export const settingsRouter = createTRPCRouter({
 	getWebServerSettings: protectedProcedure.query(async () => {
@@ -133,6 +166,43 @@ export const settingsRouter = createTRPCRouter({
 			});
 			return true;
 		}),
+	traefikAcmeStatus: adminProcedure
+		.input(z.object({ serverId: z.string().optional() }).optional())
+		.output(
+			z.object({
+				certificateCount: z.number().int().nonnegative(),
+				orphanCount: z.number().int().nonnegative(),
+				sizeBytes: z.number().int().nonnegative(),
+				storages: z.array(
+					z.object({
+						storagePath: z.string(),
+						certificateCount: z.number().int().nonnegative(),
+						orphanCount: z.number().int().nonnegative(),
+						sizeBytes: z.number().int().nonnegative(),
+					}),
+				),
+			}),
+		)
+		.query(async ({ input, ctx }) => {
+			const serverId = input?.serverId;
+			await authorizeIngressCertificateAccess(ctx, serverId);
+			const { storages } = await pruneTraefikAcme({ serverId, dryRun: true });
+			const perStorage = storages.map((storage) => ({
+				storagePath: storage.storagePath,
+				certificateCount: storage.total,
+				orphanCount: storage.pruned.length,
+				sizeBytes: storage.sizeBytes,
+			}));
+			return {
+				certificateCount: perStorage.reduce(
+					(sum, s) => sum + s.certificateCount,
+					0,
+				),
+				orphanCount: perStorage.reduce((sum, s) => sum + s.orphanCount, 0),
+				sizeBytes: perStorage.reduce((sum, s) => sum + s.sizeBytes, 0),
+				storages: perStorage,
+			};
+		}),
 	pruneTraefikAcme: adminProcedure
 		.input(
 			z
@@ -143,26 +213,15 @@ export const settingsRouter = createTRPCRouter({
 				})
 				.optional(),
 		)
+		.output(pruneTraefikAcmeResultSchema)
 		.mutation(async ({ input, ctx }) => {
 			const serverId = input?.serverId;
 			const dryRun = input?.dryRun ?? true;
 			const hosts = input?.hosts;
 
-			if (IS_CLOUD && !serverId) {
-				throw new TRPCError({
-					code: "UNAUTHORIZED",
-					message: "You are not authorized to prune local Traefik ACME storage",
-				});
-			}
+			await authorizeIngressCertificateAccess(ctx, serverId);
 
 			if (serverId) {
-				const server = await findServerById(serverId);
-				if (server.organizationId !== ctx.session.activeOrganizationId) {
-					throw new TRPCError({
-						code: "UNAUTHORIZED",
-						message: "You are not authorized to access this server",
-					});
-				}
 				const result = await pruneTraefikAcme({ serverId, dryRun, hosts });
 				if (!dryRun && result.pruned.length > 0) {
 					await audit(ctx, {

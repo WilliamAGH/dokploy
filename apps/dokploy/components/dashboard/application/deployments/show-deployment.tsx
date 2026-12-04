@@ -16,14 +16,14 @@ import { TerminalLine } from "../../docker/logs/terminal-line";
 import { type LogLine, parseLogs } from "../../docker/logs/utils";
 
 interface Props {
-	logPath: string | null;
+	deploymentId: string | null;
 	open: boolean;
 	onClose: () => void;
 	serverId?: string;
 	errorMessage?: string;
 }
 export const ShowDeployment = ({
-	logPath,
+	deploymentId,
 	open,
 	onClose,
 	serverId,
@@ -52,12 +52,12 @@ export const ShowDeployment = ({
 	};
 
 	useEffect(() => {
-		if (!open || !logPath) return;
+		if (!open || !deploymentId) return;
 
 		setData("");
 		const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
 
-		const wsUrl = `${protocol}//${window.location.host}/listen-deployment?logPath=${logPath}${serverId ? `&serverId=${serverId}` : ""}`;
+		const wsUrl = `${protocol}//${window.location.host}/listen-deployment?deploymentId=${encodeURIComponent(deploymentId)}`;
 		const ws = new WebSocket(wsUrl);
 		wsRef.current = ws; // Store WebSocket instance in ref
 
@@ -79,7 +79,7 @@ export const ShowDeployment = ({
 				wsRef.current = null;
 			}
 		};
-	}, [logPath, open]);
+	}, [deploymentId, open]);
 
 	useEffect(() => {
 		const logs = parseLogs(data);

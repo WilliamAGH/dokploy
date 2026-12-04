@@ -4,7 +4,8 @@ import {
 	findApplicationById,
 	findComposeById,
 	findDestinationById,
-	getS3Credentials,
+	getS3Flags,
+	withS3Credentials,
 	paths,
 } from "../..";
 
@@ -19,12 +20,12 @@ export const restoreVolume = async (
 	const destination = await findDestinationById(destinationId);
 	const { VOLUME_BACKUPS_PATH } = paths(!!serverId);
 	const volumeBackupPath = path.join(VOLUME_BACKUPS_PATH, volumeName);
-	const rcloneFlags = getS3Credentials(destination);
+	const rcloneFlags = getS3Flags(destination);
 	const bucketPath = `:s3:${destination.bucket}`;
 	const backupPath = `${bucketPath}/${backupFileName}`;
 
 	// Command to download backup file from S3
-	const downloadCommand = `rclone copyto ${rcloneFlags.join(" ")} ${quote([backupPath])} ${quote([`${volumeBackupPath}/${backupFileName}`])}`;
+	const downloadCommand = `rclone copyto ${rcloneFlags.join(" ")} ${quote([backupPath])} ${quote([`${volumeBackupPath}/${backupFileName}`])} >/dev/null 2>&1 || { echo "❌ Download from S3 failed (exit code $?)"; exit 1; }`;
 
 	// Base restore command that creates the volume and restores data
 	const baseRestoreCommand = `
@@ -104,24 +105,30 @@ export const restoreVolume = async (
 
 	if (serviceType === "application") {
 		const application = await findApplicationById(id);
-		return `
+		return withS3Credentials(
+			destination,
+			`
 		echo "=== VOLUME RESTORE FOR APPLICATION ==="
 		echo "Application: ${application.appName}"
 		${checkVolumeCommand}
-		`;
+		`,
+		);
 	}
 
 	if (serviceType === "compose") {
 		const compose = await findComposeById(id);
 
-		return `
+		return withS3Credentials(
+			destination,
+			`
 		echo "=== VOLUME RESTORE FOR COMPOSE ==="
 		echo "Compose: ${compose.appName}"
 		echo "Compose Type: ${compose.composeType}"
 		${checkVolumeCommand}
-		`;
+		`,
+		);
 	}
 
 	// Fallback for unknown service types
-	return checkVolumeCommand;
+	return withS3Credentials(destination, checkVolumeCommand);
 };

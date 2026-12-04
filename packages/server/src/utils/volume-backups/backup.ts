@@ -5,8 +5,9 @@ import { findDestinationById } from "@dokploy/server/services/destination";
 import type { findVolumeBackupById } from "@dokploy/server/services/volume-backups";
 import {
 	getBackupTimestamp,
-	getS3Credentials,
+	getS3Flags,
 	normalizeS3Path,
+	withS3Credentials,
 } from "../backups/utils";
 
 interface RestartSafeBackupCommandOptions {
@@ -73,15 +74,28 @@ export const getVolumeServiceAppName = (
 export const backupVolume = async (
 	volumeBackup: Awaited<ReturnType<typeof findVolumeBackupById>>,
 ) => {
-	const { serviceType, volumeName, turnOff, prefix } = volumeBackup;
 	const destination = await findDestinationById(volumeBackup.destinationId);
+	const script = await buildVolumeBackupScript(volumeBackup, destination);
+	if (!script) {
+		throw new Error(
+			`Stopping the service during a volume backup is not supported for ${volumeBackup.serviceType}`,
+		);
+	}
+	return withS3Credentials(destination, script);
+};
+
+const buildVolumeBackupScript = async (
+	volumeBackup: Awaited<ReturnType<typeof findVolumeBackupById>>,
+	destination: Awaited<ReturnType<typeof findDestinationById>>,
+) => {
+	const { serviceType, volumeName, turnOff, prefix } = volumeBackup;
 	const serverId =
 		volumeBackup.application?.serverId || volumeBackup.compose?.serverId;
 	const { VOLUME_BACKUPS_PATH, VOLUME_BACKUP_LOCK_PATH } = paths(!!serverId);
 	const s3AppName = getVolumeServiceAppName(volumeBackup);
 	const backupFileName = `${volumeName}-${getBackupTimestamp()}.tar`;
 	const bucketDestination = `${s3AppName}/${normalizeS3Path(prefix || "")}${backupFileName}`;
-	const rcloneFlags = getS3Credentials(destination);
+	const rcloneFlags = getS3Flags(destination);
 	const rcloneDestination = `:s3:${destination.bucket}/${bucketDestination}`;
 	const volumeBackupPath = path.join(VOLUME_BACKUPS_PATH, volumeBackup.appName);
 
@@ -104,7 +118,11 @@ export const backupVolume = async (
 
 	const uploadCommand = `
   echo "Starting upload to S3..."
-  ${rcloneCommand}
+  ${rcloneCommand} >/dev/null 2>&1 || {
+    UPLOAD_STATUS=$?
+    echo "❌ Upload to S3 failed (exit code $UPLOAD_STATUS)"
+    exit $UPLOAD_STATUS
+  }
   echo "Upload to S3 done ✅"
   echo "Cleaning up local backup file..."
   rm "${volumeBackupPath}/${backupFileName}"

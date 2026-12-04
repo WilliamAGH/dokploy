@@ -9,13 +9,8 @@ import type { Mariadb } from "@dokploy/server/services/mariadb";
 import { findProjectById } from "@dokploy/server/services/project";
 import { sendDatabaseBackupNotifications } from "../notifications/database-backup";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import { logBackupFailure } from "./log-failure";
-import {
-	getBackupCommand,
-	getBackupTimestamp,
-	getS3Credentials,
-	normalizeS3Path,
-} from "./utils";
+import { logBackupFailure, toBackupExecutionError } from "./failure";
+import { getBackupCommand, getBackupTimestamp, normalizeS3Path } from "./utils";
 
 export const runMariadbBackup = async (
 	mariadb: Mariadb,
@@ -34,11 +29,10 @@ export const runMariadbBackup = async (
 		description: "MariaDB Backup",
 	});
 	try {
-		const rcloneFlags = getS3Credentials(destination);
 		const rcloneDestination = `:s3:${destination.bucket}/${bucketDestination}`;
 		const backupCommand = getBackupCommand(
 			backup,
-			rcloneFlags,
+			destination,
 			rcloneDestination,
 			deployment.logPath,
 		);
@@ -60,18 +54,18 @@ export const runMariadbBackup = async (
 		});
 		await updateDeploymentStatus(deployment.deploymentId, "done");
 	} catch (error) {
-		logBackupFailure(backup, error);
+		const failure = toBackupExecutionError("Backup", error);
+		logBackupFailure(backup, failure);
 		await sendDatabaseBackupNotifications({
 			applicationName: name,
 			projectName: project.name,
 			databaseType: "mariadb",
 			type: "error",
-			// @ts-expect-error - catch bindings are unknown; the message is read from the thrown value
-			errorMessage: error?.message || "Error message not provided",
+			errorMessage: failure.message,
 			organizationId: project.organizationId,
 			databaseName: backup.database,
 		});
 		await updateDeploymentStatus(deployment.deploymentId, "error");
-		throw error;
+		throw failure;
 	}
 };

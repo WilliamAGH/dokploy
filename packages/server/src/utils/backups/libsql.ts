@@ -9,12 +9,8 @@ import type { Libsql } from "@dokploy/server/services/libsql";
 import { findProjectById } from "@dokploy/server/services/project";
 import { sendDatabaseBackupNotifications } from "../notifications/database-backup";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import {
-	getBackupCommand,
-	getBackupTimestamp,
-	getS3Credentials,
-	normalizeS3Path,
-} from "./utils";
+import { logBackupFailure, toBackupExecutionError } from "./failure";
+import { getBackupCommand, getBackupTimestamp, normalizeS3Path } from "./utils";
 
 export const runLibsqlBackup = async (
 	libsql: Libsql,
@@ -34,11 +30,10 @@ export const runLibsqlBackup = async (
 	const backupFileName = `${getBackupTimestamp()}.sql.gz`;
 	const bucketDestination = `${appName}/${normalizeS3Path(prefix)}${backupFileName}`;
 	try {
-		const rcloneFlags = getS3Credentials(destination);
 		const rcloneDestination = `:s3:${destination.bucket}/${bucketDestination}`;
 		const backupCommand = getBackupCommand(
 			backup,
-			rcloneFlags,
+			destination,
 			rcloneDestination,
 			deployment.logPath,
 		);
@@ -61,19 +56,20 @@ export const runLibsqlBackup = async (
 
 		await updateDeploymentStatus(deployment.deploymentId, "done");
 	} catch (error) {
+		const failure = toBackupExecutionError("Backup", error);
+		logBackupFailure(backup, failure);
 		await sendDatabaseBackupNotifications({
 			applicationName: name,
 			projectName: project.name,
 			databaseType: "libsql",
 			type: "error",
-			// @ts-expect-error - catch bindings are unknown; the message is read from the thrown value
-			errorMessage: error?.message || "Error message not provided",
+			errorMessage: failure.message,
 			organizationId: project.organizationId,
 			databaseName: backup.database,
 		});
 
 		await updateDeploymentStatus(deployment.deploymentId, "error");
 
-		throw error;
+		throw failure;
 	}
 };

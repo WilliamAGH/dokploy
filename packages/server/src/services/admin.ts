@@ -6,7 +6,7 @@ import {
 	user,
 } from "@dokploy/server/db/schema";
 import { TRPCError } from "@trpc/server";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { IS_CLOUD } from "../constants";
 import { getWebServerSettings } from "./web-server-settings";
 
@@ -62,6 +62,19 @@ export const findOwner = async () => {
 		});
 	}
 	return admin;
+};
+
+/**
+ * The installation operator is the owner of the oldest organization. Every
+ * organization shares one control plane, one Docker host, and one ingress, so
+ * an organization admin's role does not authorize changes to those.
+ */
+export const isInstallationOwner = async (userId: string) => {
+	const firstOrganization = await db.query.organization.findFirst({
+		columns: { ownerId: true },
+		orderBy: [asc(organization.createdAt)],
+	});
+	return firstOrganization?.ownerId === userId;
 };
 
 export const getUserByToken = async (token: string) => {

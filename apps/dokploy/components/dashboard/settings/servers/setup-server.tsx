@@ -316,7 +316,7 @@ export const SetupServer = ({ serverId, asButton = false }: Props) => {
 												<ShowDeployment
 													open={activeLog !== null}
 													onClose={() => setActiveLog(null)}
-													logPath={activeLog}
+													deploymentId={activeLog}
 												/>
 											</CardContent>
 										</Card>

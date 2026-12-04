@@ -8,6 +8,11 @@ import {
 	updateDestinationById,
 } from "@dokploy/server";
 import { db } from "@dokploy/server/db";
+import { toBackupExecutionError } from "@dokploy/server/utils/backups/failure";
+import {
+	getS3Flags,
+	withS3Credentials,
+} from "@dokploy/server/utils/backups/utils";
 import { TRPCError } from "@trpc/server";
 import { desc, eq } from "drizzle-orm";
 import { quote } from "shell-quote";
@@ -59,25 +64,22 @@ export const destinationRouter = createTRPCRouter({
 			} = input;
 			try {
 				const rcloneFlags = [
-					`--s3-access-key-id=${quote([accessKey])}`,
-					`--s3-secret-access-key=${quote([secretAccessKey])}`,
-					`--s3-region=${quote([region])}`,
-					`--s3-endpoint=${quote([endpoint])}`,
-					"--s3-no-check-bucket",
-					"--s3-force-path-style",
+					...getS3Flags({
+						region,
+						endpoint,
+						provider,
+						additionalFlags,
+					}),
 					"--retries 1",
 					"--low-level-retries 1",
 					"--timeout 10s",
 					"--contimeout 5s",
 				];
-				if (provider) {
-					rcloneFlags.unshift(`--s3-provider=${quote([provider])}`);
-				}
-				if (additionalFlags?.length) {
-					rcloneFlags.push(...additionalFlags);
-				}
 				const rcloneDestination = `:s3:${bucket}`;
-				const rcloneCommand = `rclone ls ${rcloneFlags.join(" ")} ${quote([rcloneDestination])}`;
+				const rcloneCommand = withS3Credentials(
+					{ accessKey, secretAccessKey },
+					`rclone ls ${rcloneFlags.join(" ")} ${quote([rcloneDestination])}`,
+				);
 
 				if (IS_CLOUD && !input.serverId) {
 					throw new TRPCError({
@@ -92,13 +94,12 @@ export const destinationRouter = createTRPCRouter({
 					await execAsync(rcloneCommand);
 				}
 			} catch (error) {
+				if (error instanceof TRPCError) throw error;
+				const failure = toBackupExecutionError("Connection test", error);
 				throw new TRPCError({
 					code: "BAD_REQUEST",
-					message:
-						error instanceof Error
-							? error?.message
-							: "Error connecting to bucket",
-					cause: error,
+					message: failure.message,
+					cause: failure,
 				});
 			}
 		}),
@@ -170,13 +171,12 @@ export const destinationRouter = createTRPCRouter({
 				});
 				return result;
 			} catch (error) {
+				if (error instanceof TRPCError) throw error;
+				const failure = toBackupExecutionError("Connection test", error);
 				throw new TRPCError({
 					code: "BAD_REQUEST",
-					message:
-						error instanceof Error
-							? error?.message
-							: "Error connecting to bucket",
-					cause: error,
+					message: failure.message,
+					cause: failure,
 				});
 			}
 		}),

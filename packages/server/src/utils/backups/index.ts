@@ -11,8 +11,13 @@ import { startLogCleanup } from "../access-log/handler";
 import { cleanupAll } from "../docker/utils";
 import { sendDockerCleanupNotifications } from "../notifications/docker-cleanup";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import { redactRcloneCredentials } from "./redact";
-import { getS3Credentials, normalizeS3Path, scheduleBackup } from "./utils";
+import { toBackupExecutionError } from "./failure";
+import {
+	getS3Flags,
+	normalizeS3Path,
+	scheduleBackup,
+	withS3Credentials,
+} from "./utils";
 
 export const initCronJobs = async () => {
 	console.log("Setting up cron jobs....");
@@ -134,7 +139,7 @@ export const keepLatestNBackups = async (
 
 	try {
 		const destination = await findDestinationById(backup.destinationId);
-		const rcloneFlags = getS3Credentials(destination);
+		const rcloneFlags = getS3Flags(destination);
 		const appName = getServiceAppName(backup);
 		const backupFilesPath = `:s3:${destination.bucket}/${appName}/${normalizeS3Path(backup.prefix)}`;
 
@@ -146,7 +151,10 @@ export const keepLatestNBackups = async (
 		// to test the deletion before actually deleting we can add --dry-run before ${backupFilesPath}{}
 		const rcloneDelete = `rclone delete ${rcloneFlags.join(" ")} ${backupFilesPath}{}`;
 
-		const rcloneCommand = `${rcloneList} | ${sortAndPickUnwantedBackups} ${rcloneDelete}`;
+		const rcloneCommand = withS3Credentials(
+			destination,
+			`${rcloneList} | ${sortAndPickUnwantedBackups} ${rcloneDelete}`,
+		);
 
 		if (serverId) {
 			await execAsyncRemote(serverId, rcloneCommand);
@@ -154,6 +162,9 @@ export const keepLatestNBackups = async (
 			await execAsync(rcloneCommand);
 		}
 	} catch (error) {
-		console.error(redactRcloneCredentials(String(error)));
+		console.error(
+			"Backup retention:",
+			toBackupExecutionError("Backup retention", error).message,
+		);
 	}
 };
