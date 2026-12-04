@@ -39,8 +39,8 @@ import {
 	type PreviewDeployment,
 	updatePreviewDeployment,
 } from "./preview-deployment";
-import { removeRollbackById } from "./rollbacks";
 import { findProjectById } from "./project";
+import { removeRollbackById } from "./rollbacks";
 import { findScheduleById, findScheduleOrganizationId } from "./schedule";
 import { findServerById, type Server } from "./server";
 import { findVolumeBackupById } from "./volume-backups";
@@ -1180,12 +1180,6 @@ export const findDeploymentLogLocation = async (
 ): Promise<DeploymentLogLocation> => {
 	const deployment = await findDeploymentById(deploymentId);
 	const { logPath } = deployment;
-	if (!logPath) {
-		throw new TRPCError({
-			code: "NOT_FOUND",
-			message: "Deployment has no log",
-		});
-	}
 
 	if (deployment.applicationId) {
 		const application = await findApplicationById(deployment.applicationId);

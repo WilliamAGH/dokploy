@@ -4,6 +4,8 @@ const mocks = vi.hoisted(() => ({
 	execAsync: vi.fn(),
 	execAsyncRemote: vi.fn(),
 	findDeploymentById: vi.fn(),
+	findDeploymentLogLocation: vi.fn(),
+	isInstallationOwner: vi.fn(),
 	findVolumeBackupById: vi.fn(),
 	permission: vi.fn(),
 }));
@@ -13,6 +15,8 @@ vi.mock("@dokploy/server", async (importOriginal) => ({
 	execAsync: mocks.execAsync,
 	execAsyncRemote: mocks.execAsyncRemote,
 	findDeploymentById: mocks.findDeploymentById,
+	findDeploymentLogLocation: mocks.findDeploymentLogLocation,
+	isInstallationOwner: mocks.isInstallationOwner,
 	findVolumeBackupById: mocks.findVolumeBackupById,
 }));
 vi.mock("@dokploy/server/services/permission", () => ({
@@ -37,6 +41,19 @@ describe("deployment volume-backup logs", () => {
 			deploymentId: "deployment-id",
 			volumeBackupId: "backup-id",
 			logPath: "/etc/dokploy/volume-backups/service/run.log",
+		});
+		mocks.findDeploymentLogLocation.mockImplementation(async () => {
+			const volumeBackup = await mocks.findVolumeBackupById();
+			return {
+				organizationId:
+					volumeBackup[volumeBackup.serviceType].environment.project
+						.organizationId,
+				serverId:
+					volumeBackup.application?.serverId ||
+					volumeBackup.compose?.serverId ||
+					null,
+				logPath: "/etc/dokploy/volume-backups/service/run.log",
+			};
 		});
 		mocks.execAsync.mockResolvedValue({ stdout: "\n" });
 		mocks.execAsyncRemote.mockResolvedValue({

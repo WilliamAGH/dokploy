@@ -3,13 +3,10 @@ import type { Destination } from "@dokploy/server/services/destination";
 import type { Libsql } from "@dokploy/server/services/libsql";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import {
-	getS3Flags,
-	getServiceContainerCommand,
-	withS3Credentials,
-} from "../backups/utils";
 import { toBackupExecutionError } from "../backups/failure";
+import { getS3Flags, getServiceContainerCommand } from "../backups/utils";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
+import { toRestoreScript } from "./utils";
 
 export const restoreLibsqlBackup = async (
 	libsql: Libsql,
@@ -36,9 +33,11 @@ export const restoreLibsqlBackup = async (
 		emit(`Restoring libsql from ${backupInput.backupFile}`);
 
 		if (serverId) {
-			await execAsyncRemote(serverId, withS3Credentials(destination, command));
+			await execAsyncRemote(serverId, toRestoreScript(destination, command));
 		} else {
-			await execAsync(withS3Credentials(destination, command));
+			await execAsync(toRestoreScript(destination, command), {
+				shell: "/bin/bash",
+			});
 		}
 
 		emit("Restore completed successfully!");

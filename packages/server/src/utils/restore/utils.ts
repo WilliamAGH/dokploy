@@ -1,7 +1,9 @@
+import type { Destination } from "@dokploy/server/services/destination";
 import { quote } from "shell-quote";
 import {
 	getComposeContainerCommand,
 	getServiceContainerCommand,
+	withS3Credentials,
 } from "../backups/utils";
 
 // User-controlled values are passed to the container via `docker exec -e` and
@@ -139,3 +141,11 @@ export const getRestoreCommand = ({
 
 	return cmd;
 };
+
+// A restore streams rclone into the database client, so without pipefail a
+// failed download followed by a succeeding client reports a successful restore.
+// Callers run the script under bash.
+export const toRestoreScript = (
+	destination: Pick<Destination, "accessKey" | "secretAccessKey">,
+	command: string,
+) => withS3Credentials(destination, `set -o pipefail;\n${command}`);

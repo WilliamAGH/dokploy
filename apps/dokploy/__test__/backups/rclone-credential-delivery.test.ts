@@ -2,8 +2,8 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { inspect } from "node:util";
 import type { BackupSchedule } from "@dokploy/server/services/backup";
-import { runMySqlBackup } from "@dokploy/server/utils/backups/mysql";
 import { keepLatestNBackups } from "@dokploy/server/utils/backups";
+import { runMySqlBackup } from "@dokploy/server/utils/backups/mysql";
 import {
 	restoreComposeBackup,
 	restoreLibsqlBackup,
@@ -322,6 +322,21 @@ describe("rclone credentials reach the process by environment only", () => {
 				expectNoSecrets(inspect(error, { depth: null, showHidden: true }));
 				expectNoSecrets(everythingPublished());
 				expectCredentialsInEnvironmentOnly(host.record());
+			},
+		);
+
+		it.each(engines.filter(([name]) => name !== "mongo"))(
+			"a %s restore fails when only rclone fails and the database client succeeds",
+			async (_name, run) => {
+				host.setRcloneExit(7);
+				host.setDockerExecExit(0);
+				const emitted: string[] = [];
+
+				const error = await caught(run((line) => emitted.push(line)));
+
+				expect(error).toBeInstanceOf(Error);
+				expect(emitted.join("\n")).not.toContain("Restore completed");
+				expect(emitted.at(-1)).toMatch(/^Error: Restore failed/);
 			},
 		);
 

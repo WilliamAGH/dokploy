@@ -6,9 +6,11 @@ import {
 	findAllDeploymentsByServerId,
 	findAllDeploymentsCentralized,
 	findDeploymentById,
+	findDeploymentLogLocation,
 	findScheduleById,
 	findVolumeBackupById,
 	IS_CLOUD,
+	isInstallationOwner,
 	removeDeployment,
 	resolveServicePath,
 	updateDeploymentStatus,
@@ -245,19 +247,20 @@ export const deploymentRouter = createTRPCRouter({
 		)
 		.query(async ({ input, ctx }) => {
 			const deployment = await findDeploymentById(input.deploymentId);
-			const volumeBackup = deployment.volumeBackupId
-				? await findVolumeBackupById(deployment.volumeBackupId)
-				: null;
-			if (
-				volumeBackup &&
-				volumeBackup[volumeBackup.serviceType]?.environment.project
-					.organizationId !== ctx.session.activeOrganizationId
-			) {
+			const location = await findDeploymentLogLocation(input.deploymentId);
+			const authorized =
+				location.organizationId === null
+					? await isInstallationOwner(ctx.user.id)
+					: location.organizationId === ctx.session.activeOrganizationId;
+			if (!authorized) {
 				throw new TRPCError({
 					code: "UNAUTHORIZED",
 					message: "You don't have access to this deployment.",
 				});
 			}
+			const volumeBackup = deployment.volumeBackupId
+				? await findVolumeBackupById(deployment.volumeBackupId)
+				: null;
 			const serviceId =
 				deployment.applicationId ||
 				deployment.composeId ||
@@ -266,30 +269,15 @@ export const deploymentRouter = createTRPCRouter({
 				await checkServicePermissionAndAccess(ctx, serviceId, {
 					deployment: ["read"],
 				});
-			} else if (deployment.schedule?.serverId) {
-				const targetServer = await findServerById(deployment.schedule.serverId);
-				if (targetServer.organizationId !== ctx.session.activeOrganizationId) {
-					throw new TRPCError({
-						code: "UNAUTHORIZED",
-						message: "You don't have access to this deployment.",
-					});
-				}
 			}
 
-			if (!deployment.logPath) {
+			if (!location.logPath) {
 				return "";
 			}
 
-			const command = `tail -n ${input.tail} "${deployment.logPath}" 2>/dev/null || echo ""`;
-			const serverId =
-				deployment.serverId ||
-				deployment.schedule?.serverId ||
-				deployment.application?.serverId ||
-				deployment.compose?.serverId ||
-				volumeBackup?.application?.serverId ||
-				volumeBackup?.compose?.serverId;
-			if (serverId) {
-				const { stdout } = await execAsyncRemote(serverId, command);
+			const command = `tail -n ${input.tail} "${location.logPath}" 2>/dev/null || echo ""`;
+			if (location.serverId) {
+				const { stdout } = await execAsyncRemote(location.serverId, command);
 				return stdout;
 			}
 

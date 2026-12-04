@@ -3,10 +3,10 @@ import type { Compose } from "@dokploy/server/services/compose";
 import type { Destination } from "@dokploy/server/services/destination";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import { getS3Flags, withS3Credentials } from "../backups/utils";
 import { toBackupExecutionError } from "../backups/failure";
+import { getS3Flags } from "../backups/utils";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import { getRestoreCommand } from "./utils";
+import { getRestoreCommand, toRestoreScript } from "./utils";
 
 interface DatabaseCredentials {
 	databaseUser?: string;
@@ -86,10 +86,12 @@ export const restoreComposeBackup = async (
 		if (serverId) {
 			await execAsyncRemote(
 				serverId,
-				withS3Credentials(destination, restoreCommand),
+				toRestoreScript(destination, restoreCommand),
 			);
 		} else {
-			await execAsync(withS3Credentials(destination, restoreCommand));
+			await execAsync(toRestoreScript(destination, restoreCommand), {
+				shell: "/bin/bash",
+			});
 		}
 
 		emit("Restore completed successfully!");

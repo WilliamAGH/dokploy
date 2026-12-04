@@ -3,10 +3,10 @@ import type { Destination } from "@dokploy/server/services/destination";
 import type { Mongo } from "@dokploy/server/services/mongo";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import { getS3Flags, withS3Credentials } from "../backups/utils";
 import { toBackupExecutionError } from "../backups/failure";
+import { getS3Flags } from "../backups/utils";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import { getRestoreCommand } from "./utils";
+import { getRestoreCommand, toRestoreScript } from "./utils";
 
 export const restoreMongoBackup = async (
 	mongo: Mongo,
@@ -41,9 +41,11 @@ export const restoreMongoBackup = async (
 		);
 
 		if (serverId) {
-			await execAsyncRemote(serverId, withS3Credentials(destination, command));
+			await execAsyncRemote(serverId, toRestoreScript(destination, command));
 		} else {
-			await execAsync(withS3Credentials(destination, command));
+			await execAsync(toRestoreScript(destination, command), {
+				shell: "/bin/bash",
+			});
 		}
 
 		emit("Restore completed successfully!");

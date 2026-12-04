@@ -63,7 +63,7 @@ exit 0
 const DOCKER = `#!/bin/bash
 case "$1" in
   ps) echo "container123" ;;
-  exec) cat >/dev/null; echo "dump output with $FAKE_DB_PASSWORD on stderr" >&2; exit "\${FAKE_EXIT:-0}" ;;
+  exec) cat >/dev/null; echo "dump output with $FAKE_DB_PASSWORD on stderr" >&2; exit "\${FAKE_DOCKER_EXIT:-\${FAKE_EXIT:-0}}" ;;
   run)
     dir=""; file=""
     for arg in "$@"; do
@@ -81,6 +81,8 @@ export interface FakeHost {
 	record: () => string;
 	logFile: string;
 	setRcloneExit: (code: number) => void;
+	/** Make `docker exec` succeed (or fail) independently of rclone. */
+	setDockerExecExit: (code: number) => void;
 	cleanup: () => void;
 }
 
@@ -102,6 +104,7 @@ export const installFakeHost = (): FakeHost => {
 		FAKE_RECORD: process.env.FAKE_RECORD,
 		FAKE_EXIT: process.env.FAKE_EXIT,
 		FAKE_DB_PASSWORD: process.env.FAKE_DB_PASSWORD,
+		FAKE_DOCKER_EXIT: process.env.FAKE_DOCKER_EXIT,
 	};
 	process.env.PATH = `${bin}:${process.env.PATH}`;
 	process.env.FAKE_RECORD = recordFile;
@@ -112,6 +115,9 @@ export const installFakeHost = (): FakeHost => {
 		logFile: path.join(root, "deployment.log"),
 		setRcloneExit: (code) => {
 			process.env.FAKE_EXIT = String(code);
+		},
+		setDockerExecExit: (code) => {
+			process.env.FAKE_DOCKER_EXIT = String(code);
 		},
 		cleanup: () => {
 			for (const [key, value] of Object.entries(original)) {
