@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -115,47 +116,108 @@ func getRealOS() string {
 	return runtime.GOOS
 }
 
-func GetServerMetrics() database.ServerMetric {
-	v, _ := mem.VirtualMemory()
-	c, _ := cpu.Percent(time.Second, false)
-	cpuInfo, _ := cpu.Info()
-	diskInfo, _ := disk.Usage("/")
-	netInfo, _ := net.IOCounters(false)
-	hostInfo, _ := host.Info()
-	distro := getRealOS()
+type systemProbes struct {
+	virtualMemory func() (*mem.VirtualMemoryStat, error)
+	cpuPercent    func(time.Duration, bool) ([]float64, error)
+	cpuInfo       func() ([]cpu.InfoStat, error)
+	diskUsage     func(string) (*disk.UsageStat, error)
+	netIOCounters func(bool) ([]net.IOCountersStat, error)
+	hostInfo      func() (*host.InfoStat, error)
+	osName        func() string
+}
 
-	cpuModel := ""
-	if len(cpuInfo) > 0 {
-		cpuModel = fmt.Sprintf("%s %s", cpuInfo[0].VendorID, cpuInfo[0].ModelName)
+func GetServerMetrics() database.ServerMetric {
+	return collectServerMetrics(systemProbes{
+		virtualMemory: mem.VirtualMemory,
+		cpuPercent:    cpu.Percent,
+		cpuInfo:       cpu.Info,
+		diskUsage:     disk.Usage,
+		netIOCounters: net.IOCounters,
+		hostInfo:      host.Info,
+		osName:        getRealOS,
+	})
+}
+
+func collectServerMetrics(probes systemProbes) database.ServerMetric {
+	var memTotalGB, memUsedGB, memUsedPercent float64
+	if v, err := probes.virtualMemory(); err != nil {
+		log.Printf("Error getting virtual memory: %v", err)
+	} else if v != nil {
+		memTotalGB = float64(v.Total) / 1024 / 1024 / 1024
+		memAvailableGB := float64(v.Available) / 1024 / 1024 / 1024
+		memUsedGB = memTotalGB - memAvailableGB
+		if memTotalGB > 0 {
+			memUsedPercent = (memUsedGB / memTotalGB) * 100
+		}
 	}
 
-	memTotalGB := float64(v.Total) / 1024 / 1024 / 1024
-	memAvailableGB := float64(v.Available) / 1024 / 1024 / 1024
-	memUsedGB := memTotalGB - memAvailableGB
-	memUsedPercent := (memUsedGB / memTotalGB) * 100
+	var cpuUsage float64
+	if c, err := probes.cpuPercent(time.Second, false); err != nil {
+		log.Printf("Error getting CPU percent: %v", err)
+	} else if len(c) > 0 {
+		cpuUsage = c[0]
+	}
+
+	var (
+		cpuModel         string
+		cpuPhysicalCores int32
+		cpuSpeed         float64
+	)
+	if cpuInfo, err := probes.cpuInfo(); err != nil {
+		log.Printf("Error getting CPU info: %v", err)
+	} else if len(cpuInfo) > 0 {
+		cpuModel = fmt.Sprintf("%s %s", cpuInfo[0].VendorID, cpuInfo[0].ModelName)
+		cpuPhysicalCores = int32(len(cpuInfo))
+		cpuSpeed = cpuInfo[0].Mhz
+	}
+
+	var diskUsed, totalDisk float64
+	if diskInfo, err := probes.diskUsage("/"); err != nil {
+		log.Printf("Error getting disk usage: %v", err)
+	} else if diskInfo != nil {
+		diskUsed = diskInfo.UsedPercent
+		totalDisk = float64(diskInfo.Total) / 1024 / 1024 / 1024
+	}
 
 	var networkIn, networkOut float64
-	if len(netInfo) > 0 {
+	if netInfo, err := probes.netIOCounters(false); err != nil {
+		log.Printf("Error getting network IO counters: %v", err)
+	} else if len(netInfo) > 0 {
 		networkIn = float64(netInfo[0].BytesRecv) / 1024 / 1024
 		networkOut = float64(netInfo[0].BytesSent) / 1024 / 1024
 	}
+
+	var (
+		kernel string
+		arch   string
+		uptime uint64
+	)
+	if hostInfo, err := probes.hostInfo(); err != nil {
+		log.Printf("Error getting host info: %v", err)
+	} else if hostInfo != nil {
+		kernel = hostInfo.KernelVersion
+		arch = hostInfo.KernelArch
+		uptime = hostInfo.Uptime
+	}
+
+	distro := probes.osName()
 	return database.ServerMetric{
 		Timestamp:        time.Now().UTC().Format(time.RFC3339Nano),
-		CPU:              c[0],
+		CPU:              cpuUsage,
 		CPUModel:         cpuModel,
 		CPUCores:         int32(runtime.NumCPU()),
-		CPUPhysicalCores: int32(len(cpuInfo)),
-		CPUSpeed:         float64(cpuInfo[0].Mhz),
-		OS:               getRealOS(),
+		CPUPhysicalCores: cpuPhysicalCores,
+		CPUSpeed:         cpuSpeed,
+		OS:               distro,
 		Distro:           distro,
-		Kernel:           hostInfo.KernelVersion,
-		Arch:             hostInfo.KernelArch,
+		Kernel:           kernel,
+		Arch:             arch,
 		MemUsed:          memUsedPercent,
 		MemUsedGB:        memUsedGB,
 		MemTotal:         memTotalGB,
-		Uptime:           hostInfo.Uptime,
-		DiskUsed:         float64(diskInfo.UsedPercent),
-		TotalDisk:        float64(diskInfo.Total) / 1024 / 1024 / 1024,
+		Uptime:           uptime,
+		DiskUsed:         diskUsed,
+		TotalDisk:        totalDisk,
 		NetworkIn:        networkIn,
 		NetworkOut:       networkOut,
 	}
