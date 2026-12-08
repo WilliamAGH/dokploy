@@ -19,6 +19,8 @@ type ContainerMonitor struct {
 	isRunning bool
 	mu        sync.Mutex
 	stopChan  chan struct{}
+	stopOnce  sync.Once
+	wg        sync.WaitGroup
 }
 
 func NewContainerMonitor(db *database.DB) (*ContainerMonitor, error) {
@@ -53,7 +55,9 @@ func (cm *ContainerMonitor) Start() error {
 	// log.Printf("Container metrics collection will run every %d seconds for services: %v", refreshRate, monitorConfig.IncludeServices)
 
 	ticker := time.NewTicker(duration)
+	cm.wg.Add(1)
 	go func() {
+		defer cm.wg.Done()
 		for {
 			select {
 			case <-ticker.C:
@@ -75,7 +79,10 @@ func (cm *ContainerMonitor) Start() error {
 }
 
 func (cm *ContainerMonitor) Stop() {
-	close(cm.stopChan)
+	cm.stopOnce.Do(func() {
+		close(cm.stopChan)
+	})
+	cm.wg.Wait()
 }
 
 func (cm *ContainerMonitor) collectMetrics() {

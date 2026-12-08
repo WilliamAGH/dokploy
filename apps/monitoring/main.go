@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"os"
 	"os/signal"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +37,15 @@ func main() {
 		return
 	}
 
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
 	godotenv.Load()
 
 	// Get configuration
@@ -45,23 +56,27 @@ func main() {
 	log.Printf("METRICS_CONFIG: %s", os.Getenv("METRICS_CONFIG"))
 
 	if token == "" || METRICS_URL_CALLBACK == "" {
-		log.Fatal("token and urlCallback are required in the configuration")
+		return fmt.Errorf("token and urlCallback are required in the configuration")
 	}
 
 	db, err := database.InitDB()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer db.DB.Close()
 
 	// Iniciar el sistema de limpieza de métricas
 	cleanupCron, err := database.StartMetricsCleanup(db.DB, cfg.Server.RetentionDays, cfg.Server.CronJob)
 	if err != nil {
-		log.Fatalf("Error starting metrics cleanup system: %v", err)
+		return fmt.Errorf("Error starting metrics cleanup system: %w", err)
 	}
-	defer cleanupCron.Stop()
+	defer func() { <-cleanupCron.Stop().Done() }()
 
-	app := fiber.New()
+	app := fiber.New(fiber.Config{
+		ReadTimeout:  15 * time.Second,
+		WriteTimeout: 30 * time.Second,
+		IdleTimeout:  60 * time.Second,
+	})
 
 	app.Use(cors.New(cors.Config{
 		AllowOrigins: "*",
@@ -116,10 +131,10 @@ func main() {
 
 	containerMonitor, err := containers.NewContainerMonitor(db)
 	if err != nil {
-		log.Fatalf("Failed to create container monitor: %v", err)
+		return fmt.Errorf("Failed to create container monitor: %w", err)
 	}
 	if err := containerMonitor.Start(); err != nil {
-		log.Fatalf("Failed to start container monitor: %v", err)
+		return fmt.Errorf("Failed to start container monitor: %w", err)
 	}
 	defer containerMonitor.Stop()
 
@@ -153,10 +168,12 @@ func main() {
 		return c.JSON(metrics)
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	defer wg.Wait()
 
 	go func() {
+		defer wg.Done()
 		refreshRate := cfg.Server.RefreshRate
 		duration := time.Duration(refreshRate) * time.Second
 
@@ -187,13 +204,11 @@ func main() {
 	}
 
 	log.Printf("Server starting on port %d", port)
-	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	ln, err := net.Listen("tcp4", ":"+strconv.Itoa(port))
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
-	if err := serveWithGracefulShutdown(ctx, app, ln, 5*time.Second); err != nil {
-		log.Fatal(err)
-	}
+	return serveWithGracefulShutdown(ctx, app, ln, 5*time.Second)
 }
 
 func serveWithGracefulShutdown(
@@ -202,6 +217,11 @@ func serveWithGracefulShutdown(
 	ln net.Listener,
 	shutdownTimeout time.Duration,
 ) error {
+	if ctx.Err() != nil {
+		_ = ln.Close()
+		return nil
+	}
+
 	listenErr := make(chan error, 1)
 	go func() {
 		listenErr <- app.Listener(ln)
@@ -212,11 +232,22 @@ func serveWithGracefulShutdown(
 		return err
 	case <-ctx.Done():
 		log.Printf("Received shutdown signal, shutting down monitoring server")
-		shutdownErr := app.ShutdownWithTimeout(shutdownTimeout)
-		err := <-listenErr
-		if shutdownErr != nil {
-			return shutdownErr
+		if shutdownErr := app.ShutdownWithTimeout(shutdownTimeout); shutdownErr != nil {
+			log.Printf("Graceful shutdown timed out; forcing listener close: %v", shutdownErr)
+			_ = ln.Close()
 		}
-		return err
+		select {
+		case err := <-listenErr:
+			if err != nil {
+				log.Printf("Monitoring server listener stopped with error: %v", err)
+			}
+		case <-time.After(time.Second):
+			// Handle the startup race where ShutdownWithTimeout ran before fasthttp registered ln.
+			_ = ln.Close()
+			if err := <-listenErr; err != nil {
+				log.Printf("Monitoring server listener stopped after force close: %v", err)
+			}
+		}
+		return nil
 	}
 }
