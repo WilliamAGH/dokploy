@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"log"
+	"net"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -48,6 +52,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer db.DB.Close()
 
 	// Iniciar el sistema de limpieza de métricas
 	cleanupCron, err := database.StartMetricsCleanup(db.DB, cfg.Server.RetentionDays, cfg.Server.CronJob)
@@ -148,6 +153,9 @@ func main() {
 		return c.JSON(metrics)
 	})
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
 	go func() {
 		refreshRate := cfg.Server.RefreshRate
 		duration := time.Duration(refreshRate) * time.Second
@@ -156,14 +164,19 @@ func main() {
 		ticker := time.NewTicker(duration)
 		defer ticker.Stop()
 
-		for range ticker.C {
-			metrics := monitoring.GetServerMetrics()
-			if err := db.SaveMetric(metrics); err != nil {
-				log.Printf("Error saving metrics: %v", err)
-			}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				metrics := monitoring.GetServerMetrics()
+				if err := db.SaveMetric(metrics); err != nil {
+					log.Printf("Error saving metrics: %v", err)
+				}
 
-			if err := monitoring.CheckThresholds(metrics); err != nil {
-				log.Printf("Error checking thresholds: %v", err)
+				if err := monitoring.CheckThresholds(metrics); err != nil {
+					log.Printf("Error checking thresholds: %v", err)
+				}
 			}
 		}
 	}()
@@ -174,5 +187,36 @@ func main() {
 	}
 
 	log.Printf("Server starting on port %d", port)
-	log.Fatal(app.Listen(":" + strconv.Itoa(port)))
+	ln, err := net.Listen("tcp", ":"+strconv.Itoa(port))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := serveWithGracefulShutdown(ctx, app, ln, 5*time.Second); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func serveWithGracefulShutdown(
+	ctx context.Context,
+	app *fiber.App,
+	ln net.Listener,
+	shutdownTimeout time.Duration,
+) error {
+	listenErr := make(chan error, 1)
+	go func() {
+		listenErr <- app.Listener(ln)
+	}()
+
+	select {
+	case err := <-listenErr:
+		return err
+	case <-ctx.Done():
+		log.Printf("Received shutdown signal, shutting down monitoring server")
+		shutdownErr := app.ShutdownWithTimeout(shutdownTimeout)
+		err := <-listenErr
+		if shutdownErr != nil {
+			return shutdownErr
+		}
+		return err
+	}
 }
