@@ -136,3 +136,24 @@ func TestStartPeriodicLoopCancelsAndWaitsBeforeParentCancel(t *testing.T) {
 		t.Fatal("stop deadlocked waiting for periodic loop without parent cancellation")
 	}
 }
+
+func TestStartPeriodicLoopSkipsTicksWhenPreCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	ticks := make(chan struct{}, 1)
+	stop := startPeriodicLoop(ctx, time.Millisecond, func(context.Context) {
+		select {
+		case ticks <- struct{}{}:
+		default:
+		}
+	})
+	time.Sleep(15 * time.Millisecond)
+	stop()
+
+	select {
+	case <-ticks:
+		t.Fatal("expected pre-cancelled periodic loop not to invoke tick")
+	default:
+	}
+}

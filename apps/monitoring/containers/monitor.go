@@ -56,7 +56,7 @@ func (cm *ContainerMonitor) Start() error {
 	}
 
 	// Check if there are services to monitor
-	if monitorConfig == nil || len(monitorConfig.IncludeServices) == 0 {
+	if !hasMonitoredServices() {
 		log.Printf("No services to monitor. Skipping container metrics collection")
 		return nil
 	}
@@ -64,31 +64,43 @@ func (cm *ContainerMonitor) Start() error {
 	metricsConfig := config.GetMetricsConfig()
 	duration := config.RefreshInterval(metricsConfig.Containers.RefreshRate)
 
-	// log.Printf("Container metrics collection will run every %v for services: %v", duration, monitorConfig.IncludeServices)
+	// log.Printf("Container metrics collection will run every %v", duration)
 
-	cm.startCollection(duration, func() bool {
-		return monitorConfig != nil && len(monitorConfig.IncludeServices) > 0
-	})
+	cm.startCollection(duration, hasMonitoredServices)
 
 	return nil
 }
 
+func (cm *ContainerMonitor) context() context.Context {
+	if cm.ctx != nil {
+		return cm.ctx
+	}
+	return context.Background()
+}
+
 func (cm *ContainerMonitor) startCollection(duration time.Duration, hasServices func() bool) {
+	ctx := cm.context()
 	ticker := time.NewTicker(duration)
 	cm.wg.Add(1)
 	go func() {
 		defer cm.wg.Done()
 		defer ticker.Stop()
 		for {
+			if ctx.Err() != nil {
+				return
+			}
 			select {
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				// Check again in case the configuration has changed
 				if !hasServices() {
 					log.Printf("No services to monitor. Stopping metrics collection")
 					return
 				}
 				cm.collectMetrics()
-			case <-cm.ctx.Done():
+			case <-ctx.Done():
 				return
 			}
 		}
@@ -96,6 +108,9 @@ func (cm *ContainerMonitor) startCollection(duration time.Duration, hasServices 
 }
 
 func (cm *ContainerMonitor) Stop() {
+	if cm == nil {
+		return
+	}
 	if cm.cancel != nil {
 		cm.cancel()
 	}
@@ -118,15 +133,16 @@ func (cm *ContainerMonitor) collectMetrics() {
 		cm.mu.Unlock()
 	}()
 
+	ctx := cm.context()
 	collect := cm.collectStats
 	if collect == nil {
 		collect = defaultCollectContainerStats
 	}
-	output, err := collect(cm.ctx)
+	output, err := collect(ctx)
 
 	// log.Printf("Output: %s", string(output))
 	if err != nil {
-		if cm.ctx != nil && cm.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		log.Printf("Error getting docker stats: %v", err)

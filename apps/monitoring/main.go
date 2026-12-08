@@ -210,10 +210,16 @@ func startPeriodicLoop(
 		defer ticker.Stop()
 
 		for {
+			if loopCtx.Err() != nil {
+				return
+			}
 			select {
 			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
+				if loopCtx.Err() != nil {
+					return
+				}
 				tick(loopCtx)
 			}
 		}

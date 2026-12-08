@@ -290,7 +290,7 @@ func checkThresholds(ctx context.Context, cfg *config.Config, metrics database.S
 			Token:      metricsToken,
 		}
 		if err := sendAlert(ctx, callbackURL, alert); err != nil {
-			return fmt.Errorf("failed to send CPU alert: %v", err)
+			return fmt.Errorf("failed to send CPU alert: %w", err)
 		}
 	}
 
@@ -305,7 +305,7 @@ func checkThresholds(ctx context.Context, cfg *config.Config, metrics database.S
 			Token:      metricsToken,
 		}
 		if err := sendAlert(ctx, callbackURL, alert); err != nil {
-			return fmt.Errorf("failed to send memory alert: %v", err)
+			return fmt.Errorf("failed to send memory alert: %w", err)
 		}
 	}
 

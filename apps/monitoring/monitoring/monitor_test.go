@@ -272,3 +272,29 @@ func TestSendAlertBoundsLargeErrorResponseBody(t *testing.T) {
 		t.Fatalf("expected truncated error body of %d bytes, got %d", maxAlertErrorBodySize, strings.Count(err.Error(), "x"))
 	}
 }
+
+func TestCheckThresholdsPreservesContextErrorAndHandlesNilConfig(t *testing.T) {
+	if err := checkThresholds(context.Background(), nil, database.ServerMetric{CPU: 99}); err != nil {
+		t.Fatalf("expected nil config to return nil, got %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{}
+	cfg.Server.UrlCallback = srv.URL
+	cfg.Server.Thresholds.CPU = 50
+	cfg.Server.Thresholds.Memory = 50
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if err := checkThresholds(ctx, cfg, database.ServerMetric{CPU: 90}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected wrapped context.Canceled for CPU alert, got %v", err)
+	}
+	if err := checkThresholds(ctx, cfg, database.ServerMetric{CPU: 10, MemUsed: 90}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected wrapped context.Canceled for memory alert, got %v", err)
+	}
+}

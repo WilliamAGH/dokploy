@@ -1,11 +1,12 @@
 package config
 
 import (
+	"math"
 	"testing"
 	"time"
 )
 
-func TestRefreshIntervalNormalizesNonPositiveValues(t *testing.T) {
+func TestRefreshIntervalNormalizesNonPositiveAndOverflowValues(t *testing.T) {
 	cases := []struct {
 		seconds int
 		want    time.Duration
@@ -13,6 +14,7 @@ func TestRefreshIntervalNormalizesNonPositiveValues(t *testing.T) {
 		{seconds: 0, want: DefaultRefreshRate * time.Second},
 		{seconds: -15, want: DefaultRefreshRate * time.Second},
 		{seconds: 15, want: 15 * time.Second},
+		{seconds: math.MaxInt, want: time.Duration(maxRefreshRateSeconds) * time.Second},
 	}
 
 	for _, tc := range cases {

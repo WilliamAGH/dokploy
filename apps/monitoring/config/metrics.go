@@ -3,18 +3,26 @@ package config
 import (
 	"encoding/json"
 	"log"
+	"math"
 	"os"
 	"sync"
 	"time"
 )
 
-const DefaultRefreshRate = 60
+const (
+	DefaultRefreshRate    = 60
+	maxRefreshRateSeconds = math.MaxInt64 / int64(time.Second)
+)
 
 // RefreshInterval converts a configured refresh interval in seconds to a positive
-// duration, falling back to DefaultRefreshRate when non-positive.
+// duration, falling back to DefaultRefreshRate when non-positive and clamping
+// oversized values to prevent int64 duration overflow.
 func RefreshInterval(seconds int) time.Duration {
 	if seconds <= 0 {
 		return DefaultRefreshRate * time.Second
+	}
+	if int64(seconds) > maxRefreshRateSeconds {
+		return time.Duration(maxRefreshRateSeconds) * time.Second
 	}
 	return time.Duration(seconds) * time.Second
 }
