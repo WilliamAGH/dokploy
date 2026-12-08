@@ -1,6 +1,7 @@
 package containers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -14,13 +15,16 @@ import (
 	"github.com/mauriciogm/dokploy/apps/monitoring/database"
 )
 
+const containerStatsTimeout = 30 * time.Second
+
 type ContainerMonitor struct {
-	db        *database.DB
-	isRunning bool
-	mu        sync.Mutex
-	stopChan  chan struct{}
-	stopOnce  sync.Once
-	wg        sync.WaitGroup
+	db           *database.DB
+	isRunning    bool
+	mu           sync.Mutex
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	collectStats func(context.Context) ([]byte, error)
 }
 
 func NewContainerMonitor(db *database.DB) (*ContainerMonitor, error) {
@@ -28,10 +32,22 @@ func NewContainerMonitor(db *database.DB) (*ContainerMonitor, error) {
 		return nil, fmt.Errorf("failed to initialize container metrics table: %v", err)
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	return &ContainerMonitor{
-		db:       db,
-		stopChan: make(chan struct{}),
+		db:           db,
+		ctx:          ctx,
+		cancel:       cancel,
+		collectStats: defaultCollectContainerStats,
 	}, nil
+}
+
+func defaultCollectContainerStats(ctx context.Context) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, containerStatsTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(cmdCtx, "docker", "stats", "--no-stream", "--format",
+		`{"BlockIO":"{{.BlockIO}}","CPUPerc":"{{.CPUPerc}}","ID":"{{.ID}}","MemPerc":"{{.MemPerc}}","MemUsage":"{{.MemUsage}}","Name":"{{.Name}}","NetIO":"{{.NetIO}}"}`)
+	return cmd.CombinedOutput()
 }
 
 func (cm *ContainerMonitor) Start() error {
@@ -40,48 +56,49 @@ func (cm *ContainerMonitor) Start() error {
 	}
 
 	// Check if there are services to monitor
-	if len(monitorConfig.IncludeServices) == 0 {
+	if monitorConfig == nil || len(monitorConfig.IncludeServices) == 0 {
 		log.Printf("No services to monitor. Skipping container metrics collection")
 		return nil
 	}
 
 	metricsConfig := config.GetMetricsConfig()
-	refreshRate := metricsConfig.Containers.RefreshRate
-	if refreshRate == 0 {
-		refreshRate = 60 // default refresh rate
-	}
-	duration := time.Duration(refreshRate) * time.Second
+	duration := config.RefreshInterval(metricsConfig.Containers.RefreshRate)
 
-	// log.Printf("Container metrics collection will run every %d seconds for services: %v", refreshRate, monitorConfig.IncludeServices)
+	// log.Printf("Container metrics collection will run every %v for services: %v", duration, monitorConfig.IncludeServices)
 
-	ticker := time.NewTicker(duration)
-	cm.wg.Add(1)
-	go func() {
-		defer cm.wg.Done()
-		for {
-			select {
-			case <-ticker.C:
-				// Check again in case the configuration has changed
-				if len(monitorConfig.IncludeServices) == 0 {
-					log.Printf("No services to monitor. Stopping metrics collection")
-					ticker.Stop()
-					return
-				}
-				cm.collectMetrics()
-			case <-cm.stopChan:
-				ticker.Stop()
-				return
-			}
-		}
-	}()
+	cm.startCollection(duration, func() bool {
+		return monitorConfig != nil && len(monitorConfig.IncludeServices) > 0
+	})
 
 	return nil
 }
 
+func (cm *ContainerMonitor) startCollection(duration time.Duration, hasServices func() bool) {
+	ticker := time.NewTicker(duration)
+	cm.wg.Add(1)
+	go func() {
+		defer cm.wg.Done()
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				// Check again in case the configuration has changed
+				if !hasServices() {
+					log.Printf("No services to monitor. Stopping metrics collection")
+					return
+				}
+				cm.collectMetrics()
+			case <-cm.ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
 func (cm *ContainerMonitor) Stop() {
-	cm.stopOnce.Do(func() {
-		close(cm.stopChan)
-	})
+	if cm.cancel != nil {
+		cm.cancel()
+	}
 	cm.wg.Wait()
 }
 
@@ -101,13 +118,17 @@ func (cm *ContainerMonitor) collectMetrics() {
 		cm.mu.Unlock()
 	}()
 
-	cmd := exec.Command("docker", "stats", "--no-stream", "--format",
-		`{"BlockIO":"{{.BlockIO}}","CPUPerc":"{{.CPUPerc}}","ID":"{{.ID}}","MemPerc":"{{.MemPerc}}","MemUsage":"{{.MemUsage}}","Name":"{{.Name}}","NetIO":"{{.NetIO}}"}`)
-
-	output, err := cmd.CombinedOutput()
+	collect := cm.collectStats
+	if collect == nil {
+		collect = defaultCollectContainerStats
+	}
+	output, err := collect(cm.ctx)
 
 	// log.Printf("Output: %s", string(output))
 	if err != nil {
+		if cm.ctx != nil && cm.ctx.Err() != nil {
+			return
+		}
 		log.Printf("Error getting docker stats: %v", err)
 		return
 	}

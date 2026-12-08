@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -72,23 +73,66 @@ func TestServeWithGracefulShutdownPreCancelledContextReturnsNil(t *testing.T) {
 	}
 }
 
+type stubAddr struct{}
+
+func (stubAddr) Network() string { return "tcp" }
+func (stubAddr) String() string  { return "127.0.0.1:0" }
+
+type failingListener struct {
+	err error
+}
+
+func (l *failingListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingListener) Close() error              { return nil }
+func (l *failingListener) Addr() net.Addr            { return stubAddr{} }
+
 func TestServeWithGracefulShutdownPropagatesListenError(t *testing.T) {
 	app := fiber.New(fiber.Config{DisableStartupMessage: true})
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	_ = ln.Close()
+	wantErr := errors.New("accept boom")
+	ln := &failingListener{err: wantErr}
 
-	// Closed listener causes fasthttp Serve to return nil (EOF); verify it exits without hanging.
 	done := make(chan error, 1)
 	go func() {
 		done <- serveWithGracefulShutdown(context.Background(), app, ln, time.Second)
 	}()
 
 	select {
-	case <-done:
+	case got := <-done:
+		if !errors.Is(got, wantErr) {
+			t.Fatalf("expected %v, got %v", wantErr, got)
+		}
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for closed-listener exit")
+		t.Fatal("timed out waiting for failing-listener exit")
+	}
+}
+
+func TestStartPeriodicLoopCancelsAndWaitsBeforeParentCancel(t *testing.T) {
+	started := make(chan struct{})
+	var notifyOnce bool
+
+	stop := startPeriodicLoop(context.Background(), 5*time.Millisecond, func(loopCtx context.Context) {
+		if !notifyOnce {
+			notifyOnce = true
+			close(started)
+		}
+		<-loopCtx.Done()
+	})
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for periodic tick")
+	}
+
+	done := make(chan struct{})
+	go func() {
+		stop()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("stop deadlocked waiting for periodic loop without parent cancellation")
 	}
 }

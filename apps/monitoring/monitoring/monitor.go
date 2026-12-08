@@ -2,6 +2,7 @@ package monitoring
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -246,8 +247,23 @@ func ConvertToSystemMetrics(metric database.ServerMetric) SystemMetrics {
 	}
 }
 
-func CheckThresholds(metrics database.ServerMetric) error {
-	cfg := config.GetMetricsConfig()
+const (
+	alertHTTPTimeout      = 5 * time.Second
+	maxAlertErrorBodySize = 4096
+)
+
+var alertHTTPClient = &http.Client{
+	Timeout: alertHTTPTimeout,
+}
+
+func CheckThresholds(ctx context.Context, metrics database.ServerMetric) error {
+	return checkThresholds(ctx, config.GetMetricsConfig(), metrics)
+}
+
+func checkThresholds(ctx context.Context, cfg *config.Config, metrics database.ServerMetric) error {
+	if cfg == nil {
+		return nil
+	}
 	cpuThreshold := float64(cfg.Server.Thresholds.CPU)
 	memThreshold := float64(cfg.Server.Thresholds.Memory)
 	callbackURL := cfg.Server.UrlCallback
@@ -273,7 +289,7 @@ func CheckThresholds(metrics database.ServerMetric) error {
 			Timestamp:  metrics.Timestamp,
 			Token:      metricsToken,
 		}
-		if err := sendAlert(callbackURL, alert); err != nil {
+		if err := sendAlert(ctx, callbackURL, alert); err != nil {
 			return fmt.Errorf("failed to send CPU alert: %v", err)
 		}
 	}
@@ -288,7 +304,7 @@ func CheckThresholds(metrics database.ServerMetric) error {
 			Timestamp:  metrics.Timestamp,
 			Token:      metricsToken,
 		}
-		if err := sendAlert(callbackURL, alert); err != nil {
+		if err := sendAlert(ctx, callbackURL, alert); err != nil {
 			return fmt.Errorf("failed to send memory alert: %v", err)
 		}
 	}
@@ -296,7 +312,7 @@ func CheckThresholds(metrics database.ServerMetric) error {
 	return nil
 }
 
-func sendAlert(callbackURL string, payload AlertPayload) error {
+func sendAlert(ctx context.Context, callbackURL string, payload AlertPayload) error {
 	if callbackURL == "" {
 		return fmt.Errorf("callback URL is not set")
 	}
@@ -309,14 +325,23 @@ func sendAlert(callbackURL string, payload AlertPayload) error {
 		return fmt.Errorf("failed to marshal alert payload: %v", err)
 	}
 
-	resp, err := http.Post(callbackURL, "application/json", bytes.NewBuffer(jsonData))
+	reqCtx, cancel := context.WithTimeout(ctx, alertHTTPTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, callbackURL, bytes.NewBuffer(jsonData))
 	if err != nil {
-		return fmt.Errorf("failed to send POST request: %v", err)
+		return fmt.Errorf("failed to create POST request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := alertHTTPClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to send POST request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		bodyBytes, _ := io.ReadAll(resp.Body)
+		bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxAlertErrorBodySize))
 		return fmt.Errorf("received non-OK response status: %s, body: %s", resp.Status, string(bodyBytes))
 	}
 

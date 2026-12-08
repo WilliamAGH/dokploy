@@ -5,7 +5,19 @@ import (
 	"log"
 	"os"
 	"sync"
+	"time"
 )
+
+const DefaultRefreshRate = 60
+
+// RefreshInterval converts a configured refresh interval in seconds to a positive
+// duration, falling back to DefaultRefreshRate when non-positive.
+func RefreshInterval(seconds int) time.Duration {
+	if seconds <= 0 {
+		return DefaultRefreshRate * time.Second
+	}
+	return time.Duration(seconds) * time.Second
+}
 
 type Config struct {
 	Server struct {

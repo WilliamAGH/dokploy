@@ -168,35 +168,19 @@ func run() error {
 		return c.JSON(metrics)
 	})
 
-	var wg sync.WaitGroup
-	wg.Add(1)
-	defer wg.Wait()
-
-	go func() {
-		defer wg.Done()
-		refreshRate := cfg.Server.RefreshRate
-		duration := time.Duration(refreshRate) * time.Second
-
-		log.Printf("Refreshing server metrics every %v", duration)
-		ticker := time.NewTicker(duration)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				metrics := monitoring.GetServerMetrics()
-				if err := db.SaveMetric(metrics); err != nil {
-					log.Printf("Error saving metrics: %v", err)
-				}
-
-				if err := monitoring.CheckThresholds(metrics); err != nil {
-					log.Printf("Error checking thresholds: %v", err)
-				}
-			}
+	duration := config.RefreshInterval(cfg.Server.RefreshRate)
+	log.Printf("Refreshing server metrics every %v", duration)
+	stopMetricsLoop := startPeriodicLoop(ctx, duration, func(loopCtx context.Context) {
+		metrics := monitoring.GetServerMetrics()
+		if err := db.SaveMetric(metrics); err != nil {
+			log.Printf("Error saving metrics: %v", err)
 		}
-	}()
+
+		if err := monitoring.CheckThresholds(loopCtx, metrics); err != nil {
+			log.Printf("Error checking thresholds: %v", err)
+		}
+	})
+	defer stopMetricsLoop()
 
 	port := cfg.Server.Port
 	if port == 0 {
@@ -209,6 +193,36 @@ func run() error {
 		return err
 	}
 	return serveWithGracefulShutdown(ctx, app, ln, 5*time.Second)
+}
+
+func startPeriodicLoop(
+	ctx context.Context,
+	interval time.Duration,
+	tick func(context.Context),
+) func() {
+	loopCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+
+	go func() {
+		defer wg.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+
+		for {
+			select {
+			case <-loopCtx.Done():
+				return
+			case <-ticker.C:
+				tick(loopCtx)
+			}
+		}
+	}()
+
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
 
 func serveWithGracefulShutdown(

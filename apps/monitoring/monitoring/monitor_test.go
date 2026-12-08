@@ -1,10 +1,15 @@
 package monitoring
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +18,9 @@ import (
 	"github.com/shirou/gopsutil/v3/host"
 	"github.com/shirou/gopsutil/v3/mem"
 	"github.com/shirou/gopsutil/v3/net"
+
+	"github.com/mauriciogm/dokploy/apps/monitoring/config"
+	"github.com/mauriciogm/dokploy/apps/monitoring/database"
 )
 
 func TestCollectServerMetricsGuardsErrorsNilAndEmptySlices(t *testing.T) {
@@ -169,5 +177,98 @@ func TestCollectServerMetricsPopulatesCPUInfoWhenPresent(t *testing.T) {
 	}
 	if metric.CPUSpeed != 3000 {
 		t.Fatalf("CPUSpeed = %v, want 3000", metric.CPUSpeed)
+	}
+}
+
+func TestSendAlertCancelsOnContextCancellation(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- sendAlert(ctx, srv.URL, AlertPayload{Type: "CPU", Value: 95})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for alert HTTP request to reach server")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled error, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("sendAlert did not abort promptly on context cancellation")
+	}
+}
+
+func TestCheckThresholdsPostsWrappedPayload(t *testing.T) {
+	var received map[string]AlertPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			t.Errorf("decode request payload: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg := &config.Config{}
+	cfg.Server.ServerType = "dokploy"
+	cfg.Server.Token = "secret-token"
+	cfg.Server.UrlCallback = srv.URL
+	cfg.Server.Thresholds.CPU = 80
+	cfg.Server.Thresholds.Memory = 90
+
+	err := checkThresholds(context.Background(), cfg, database.ServerMetric{
+		Timestamp: "2026-12-08T11:30:00Z",
+		CPU:       85.5,
+		MemUsed:   40.0,
+	})
+	if err != nil {
+		t.Fatalf("checkThresholds returned unexpected error: %v", err)
+	}
+
+	got, ok := received["json"]
+	if !ok {
+		t.Fatalf("expected payload wrapped under json key, got %v", received)
+	}
+	if got.Type != "CPU" || got.Token != "secret-token" || got.Value != 85.5 || got.Threshold != 80 {
+		t.Fatalf("unexpected alert payload: %+v", got)
+	}
+}
+
+func TestSendAlertBoundsLargeErrorResponseBody(t *testing.T) {
+	oversized := strings.Repeat("x", maxAlertErrorBodySize+1024)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, oversized)
+	}))
+	defer srv.Close()
+
+	err := sendAlert(context.Background(), srv.URL, AlertPayload{Type: "Memory"})
+	if err == nil {
+		t.Fatal("expected non-OK response error")
+	}
+	if strings.Count(err.Error(), "x") != maxAlertErrorBodySize {
+		t.Fatalf("expected truncated error body of %d bytes, got %d", maxAlertErrorBodySize, strings.Count(err.Error(), "x"))
 	}
 }
