@@ -24,7 +24,10 @@ import {
 	writeConfig,
 	writeConfigRemote,
 } from "@dokploy/server/utils/traefik/application";
-import { manageDomain } from "@dokploy/server/utils/traefik/domain";
+import {
+	ingressTargets,
+	manageDomain,
+} from "@dokploy/server/utils/traefik/domain";
 import { removeForwardAuthMiddleware } from "@dokploy/server/utils/traefik/forward-auth";
 import {
 	deleteAllMiddlewares,
@@ -60,7 +63,7 @@ import {
 	updatePostgresById,
 } from "./postgres";
 import { deployRedis, findRedisById, updateRedisById } from "./redis";
-import { findServerById } from "./server";
+import { assertIngressServersShareSwarm, findServerById } from "./server";
 
 export type TransferServiceInput = z.infer<typeof apiTransferService> & {
 	organizationId: string;
@@ -104,7 +107,11 @@ const isCompose = (service: TransferableService): service is ComposeService =>
 const updateServer = async (
 	serviceType: ServiceType,
 	serviceId: string,
-	data: { serverId: string | null; networkIds?: string[] | null },
+	data: {
+		serverId: string | null;
+		networkIds?: string[] | null;
+		ingressServerIds?: string[];
+	},
 ) => {
 	switch (serviceType) {
 		case "application":
@@ -112,17 +119,35 @@ const updateServer = async (
 		case "compose":
 			return await updateCompose(serviceId, { serverId: data.serverId });
 		case "postgres":
-			return await updatePostgresById(serviceId, data);
+			return await updatePostgresById(serviceId, {
+				serverId: data.serverId,
+				networkIds: data.networkIds,
+			});
 		case "mysql":
-			return await updateMySqlById(serviceId, data);
+			return await updateMySqlById(serviceId, {
+				serverId: data.serverId,
+				networkIds: data.networkIds,
+			});
 		case "mariadb":
-			return await updateMariadbById(serviceId, data);
+			return await updateMariadbById(serviceId, {
+				serverId: data.serverId,
+				networkIds: data.networkIds,
+			});
 		case "mongo":
-			return await updateMongoById(serviceId, data);
+			return await updateMongoById(serviceId, {
+				serverId: data.serverId,
+				networkIds: data.networkIds,
+			});
 		case "redis":
-			return await updateRedisById(serviceId, data);
+			return await updateRedisById(serviceId, {
+				serverId: data.serverId,
+				networkIds: data.networkIds,
+			});
 		case "libsql":
-			return await updateLibsqlById(serviceId, data);
+			return await updateLibsqlById(serviceId, {
+				serverId: data.serverId,
+				networkIds: data.networkIds,
+			});
 	}
 };
 
@@ -324,13 +349,34 @@ const moveTraefikConfig = async (
 	log(`  Traefik configuration recreated (${moved.domains.length} domains)`);
 };
 
-const removeSourceTraefikConfig = async (source: ApplicationService) => {
-	for (const domain of source.domains) {
-		await removePathMiddlewares(source, domain.uniqueConfigKey);
-		await removeForwardAuthMiddleware(source, domain.uniqueConfigKey);
+const removeTraefikConfigForTarget = async (
+	target: Parameters<typeof removePathMiddlewares>[0],
+	domains: ApplicationService["domains"],
+) => {
+	for (const domain of domains) {
+		await removePathMiddlewares(target, domain.uniqueConfigKey);
+		await removeForwardAuthMiddleware(target, domain.uniqueConfigKey);
 	}
-	await deleteAllMiddlewares(source);
-	await removeTraefikConfig(source.appName, source.serverId);
+	await deleteAllMiddlewares(target);
+	await removeTraefikConfig(target.appName, target.serverId);
+};
+
+const removeSourceTraefikConfig = async (
+	source: ApplicationService,
+	targetServerId: string | null,
+	keptIngressServerIds: readonly string[],
+) => {
+	const preserved = new Set(keptIngressServerIds);
+	await removeTraefikConfigForTarget(source, source.domains);
+	for (const extraTarget of ingressTargets(source).slice(1)) {
+		if (
+			extraTarget.serverId === targetServerId ||
+			(extraTarget.serverId && preserved.has(extraTarget.serverId))
+		) {
+			continue;
+		}
+		await removeTraefikConfigForTarget(extraTarget, source.domains);
+	}
 };
 
 const moveDeploymentLogs = async (
@@ -368,13 +414,20 @@ const cleanupSource = async (
 	volumes: string[],
 	removeSourceData: boolean,
 	log: Logger,
+	targetServerId: string | null,
+	keptIngressServerIds: readonly string[],
 ) => {
 	const serverId = service.serverId ?? null;
 	const steps: Array<() => Promise<unknown>> = [];
 
 	if (isApplication(service)) {
 		steps.push(
-			() => removeSourceTraefikConfig(service),
+			() =>
+				removeSourceTraefikConfig(
+					service,
+					targetServerId,
+					keptIngressServerIds,
+				),
 			() => removeService(service.appName, serverId),
 			() => removeDirectoryCode(service.appName, serverId),
 			() => removeMonitoringDirectory(service.appName, serverId),
@@ -542,9 +595,29 @@ export const transferService = async (
 				`Detaching networks not available on ${targetName}: ${networks.dropped.join(", ")}`,
 			);
 		}
+		const originalIngressServerIds = isApplication(service)
+			? (service.ingressServerIds ?? [])
+			: undefined;
+		let nextIngressServerIds = originalIngressServerIds?.filter(
+			(id) => id !== targetServerId,
+		);
+		if (nextIngressServerIds && nextIngressServerIds.length > 0) {
+			try {
+				await assertIngressServersShareSwarm(
+					targetServerId,
+					nextIngressServerIds,
+				);
+			} catch {
+				log(
+					`Clearing extra ingress servers not in ${targetName}'s Swarm: ${nextIngressServerIds.join(", ")}`,
+				);
+				nextIngressServerIds = [];
+			}
+		}
 		await updateServer(serviceType, serviceId, {
 			serverId: targetServerId,
 			networkIds: originalNetworkIds === undefined ? undefined : networks.kept,
+			ingressServerIds: nextIngressServerIds,
 		});
 		switched = true;
 		const moved = await findService(serviceType, serviceId);
@@ -565,13 +638,23 @@ export const transferService = async (
 		}
 
 		log(`Cleaning up ${sourceName}`);
-		await cleanupSource(service, volumes, removeSourceData, log);
+		await cleanupSource(
+			service,
+			volumes,
+			removeSourceData,
+			log,
+			targetServerId,
+			nextIngressServerIds ?? [],
+		);
 		await updateStatus(serviceType, serviceId, "idle");
 	} catch (error) {
 		if (switched) {
 			await updateServer(serviceType, serviceId, {
 				serverId: sourceServerId,
 				networkIds: originalNetworkIds,
+				ingressServerIds: isApplication(service)
+					? (service.ingressServerIds ?? [])
+					: undefined,
 			});
 		}
 		log(`Data already copied to ${targetName} was left in place`);

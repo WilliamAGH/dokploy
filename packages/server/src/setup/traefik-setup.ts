@@ -199,7 +199,7 @@ const recreateStandaloneTraefik = async ({
 				console.log(`Traefik could not attach at ${address}: `, error);
 				await candidate.remove({ force: true }).catch(() => {});
 				created = undefined;
-				if (isHostStartFailure(error)) break;
+				if (isHostStartFailure(error)) throw error;
 				continue;
 			}
 			await waitUntilStable(candidate);

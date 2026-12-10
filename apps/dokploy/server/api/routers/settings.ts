@@ -332,7 +332,7 @@ export const settingsRouter = createTRPCRouter({
 	certificateConflicts: adminProcedure
 		.input(apiServerSchema)
 		.query(async ({ input, ctx }) => {
-			await assertServerAccess(ctx.session, input?.serverId);
+			await authorizeIngressCertificateAccess(ctx, input?.serverId);
 			return findShadowedLetsEncryptHosts(
 				input?.serverId ?? null,
 				ctx.session.activeOrganizationId,
@@ -346,7 +346,7 @@ export const settingsRouter = createTRPCRouter({
 			}),
 		)
 		.mutation(async ({ input, ctx }) => {
-			await assertServerAccess(ctx.session, input.serverId);
+			await authorizeIngressCertificateAccess(ctx, input.serverId);
 			const removed = await removeShadowedLetsEncryptCertificates(
 				input.serverId ?? null,
 				ctx.session.activeOrganizationId,

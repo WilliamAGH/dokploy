@@ -6,10 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const state = vi.hoisted(() => ({
 	dynamicDir: "",
 	execAsyncRemote: vi.fn(),
+	writeFileRemote: vi.fn(),
 }));
 
 vi.mock("@dokploy/server/constants", () => ({
 	paths: (isServer: boolean) => ({
+		MAIN_TRAEFIK_PATH: isServer
+			? "/etc/dokploy/traefik"
+			: path.dirname(state.dynamicDir),
 		DYNAMIC_TRAEFIK_PATH: isServer
 			? "/etc/dokploy/traefik/dynamic"
 			: state.dynamicDir,
@@ -18,6 +22,7 @@ vi.mock("@dokploy/server/constants", () => ({
 
 vi.mock("@dokploy/server/utils/process/execAsync", () => ({
 	execAsyncRemote: state.execAsyncRemote,
+	writeFileRemote: state.writeFileRemote,
 }));
 
 const {
@@ -49,6 +54,7 @@ const store = () => ({
 beforeEach(() => {
 	state.dynamicDir = fs.mkdtempSync(path.join(os.tmpdir(), "acme-"));
 	state.execAsyncRemote.mockReset();
+	state.writeFileRemote.mockReset();
 });
 
 afterEach(() => {
@@ -152,16 +158,29 @@ describe("readAcmeFile / writeAcmeFile", () => {
 		expect(await readAcmeFile(null)).toBe("");
 	});
 
-	it("writes a remote file through stdin, quoted", async () => {
+	it("writes a remote file atomically with 0600 outside dynamic/", async () => {
 		state.execAsyncRemote.mockResolvedValue({ stdout: "", stderr: "" });
+		state.writeFileRemote.mockResolvedValue(undefined);
 
 		await writeAcmeFile("content", "server-1");
 
-		const [serverId, command, , input] = state.execAsyncRemote.mock.calls[0]!;
-		expect(serverId).toBe("server-1");
-		expect(command).toBe(
-			"cat > /etc/dokploy/traefik/dynamic/acme.json.tmp && chmod 600 /etc/dokploy/traefik/dynamic/acme.json.tmp && mv /etc/dokploy/traefik/dynamic/acme.json.tmp /etc/dokploy/traefik/dynamic/acme.json",
+		const [installServerId, installCommand] =
+			state.execAsyncRemote.mock.calls[0]!;
+		expect(installServerId).toBe("server-1");
+		const tmpMatch = installCommand.match(
+			/^install -m 600 \/dev\/null '(\/etc\/dokploy\/traefik\/\.acme-prune-[a-f0-9]+\.tmp)'$/,
 		);
-		expect(input).toBe("content");
+		expect(tmpMatch?.[1]).toBeDefined();
+		const tmpPath = tmpMatch![1]!;
+
+		expect(state.writeFileRemote).toHaveBeenCalledWith(
+			"server-1",
+			tmpPath,
+			"content",
+		);
+		expect(state.execAsyncRemote.mock.calls[1]).toEqual([
+			"server-1",
+			`chmod 600 '${tmpPath}' && mv -f '${tmpPath}' '/etc/dokploy/traefik/dynamic/acme.json'`,
+		]);
 	});
 });

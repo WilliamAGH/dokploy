@@ -299,9 +299,10 @@ const writeHostAcmeAtomic = async (
 	const { MAIN_TRAEFIK_PATH } = serverConstants.paths(Boolean(serverId));
 	// Stage outside dynamic/ so Traefik's watcher never observes a partial write, and create
 	// the temp file with mode 0600 before writing private keys so they are never world-readable.
-	const stageDir = filePath.startsWith(`${MAIN_TRAEFIK_PATH}/`)
-		? MAIN_TRAEFIK_PATH
-		: path.dirname(filePath);
+	const stageDir =
+		MAIN_TRAEFIK_PATH && filePath.startsWith(`${MAIN_TRAEFIK_PATH}/`)
+			? MAIN_TRAEFIK_PATH
+			: path.dirname(filePath);
 	const tmpPath = path.posix.join(
 		stageDir,
 		`.acme-prune-${randomBytes(8).toString("hex")}.tmp`,
@@ -571,19 +572,7 @@ export const writeAcmeFile = async (
 	serverId?: string | null,
 	file = acmeFilePath(serverId),
 ) => {
-	const tmp = `${file}.tmp`;
-	if (serverId) {
-		await execProcess.execAsyncRemote(
-			serverId,
-			`cat > ${quote([tmp])} && chmod 600 ${quote([tmp])} && mv ${quote([tmp])} ${quote([file])}`,
-			undefined,
-			content,
-		);
-		return;
-	}
-	fs.writeFileSync(tmp, content);
-	fs.chmodSync(tmp, 0o600);
-	fs.renameSync(tmp, file);
+	await writeHostAcmeAtomic(file, content, serverId ?? undefined);
 };
 
 const parseAcmeStore = (raw: string): AcmeStore | null => {

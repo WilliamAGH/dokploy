@@ -219,7 +219,7 @@ export const destinationRouter = createTRPCRouter({
 				return result;
 			} catch (error) {
 				if (error instanceof TRPCError) throw error;
-				const failure = toBackupExecutionError("Connection test", error);
+				const failure = toBackupExecutionError("Destination update", error);
 				throw new TRPCError({
 					code: "BAD_REQUEST",
 					message: failure.message,

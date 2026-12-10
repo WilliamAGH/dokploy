@@ -23,6 +23,7 @@ const state = vi.hoisted(() => ({
 	sso: undefined as unknown,
 	execAsync: vi.fn(),
 	execAsyncRemote: vi.fn(),
+	writeFileRemote: vi.fn(),
 	reloadDockerResource: vi.fn(),
 }));
 
@@ -55,6 +56,7 @@ vi.mock("@dokploy/server/services/settings", () => ({
 vi.mock("@dokploy/server/utils/process/execAsync", () => ({
 	execAsync: state.execAsync,
 	execAsyncRemote: state.execAsyncRemote,
+	writeFileRemote: state.writeFileRemote,
 	sleep: async () => {},
 }));
 
@@ -547,22 +549,39 @@ describe("removeShadowedLetsEncryptCertificates", () => {
 				application: onServer("server-1", "org-a"),
 			}));
 			state.execAsyncRemote.mockReset();
+			state.writeFileRemote.mockImplementation(
+				async (_serverId: string, filePath: string, content: string) => {
+					fs.writeFileSync(filePath, content, {
+						mode: 0o600,
+						encoding: "utf8",
+					});
+				},
+			);
 			state.execAsyncRemote.mockImplementation(
-				async (
-					_serverId: string,
-					command: string,
-					_onData: unknown,
-					input?: string,
-				) => {
-					if (command.startsWith("cat > ")) {
-						fs.writeFileSync(acmeFile(), input ?? "");
-					} else if (command.startsWith("cat ")) {
+				async (_serverId: string, command: string) => {
+					const installMatch = command.match(
+						/^install -m 600 \/dev\/null '([^']+)'$/,
+					);
+					if (installMatch?.[1]) {
+						fs.writeFileSync(installMatch[1], "", { mode: 0o600 });
+						return { stdout: "", stderr: "" };
+					}
+					const moveMatch = command.match(
+						/^chmod 600 '([^']+)' && mv -f '([^']+)' '([^']+)'$/,
+					);
+					if (moveMatch?.[2] && moveMatch?.[3]) {
+						fs.chmodSync(moveMatch[2], 0o600);
+						fs.renameSync(moveMatch[2], moveMatch[3]);
+						return { stdout: "", stderr: "" };
+					}
+					if (command.startsWith("cat ")) {
 						const file = command.split(" ")[1]!;
 						return {
 							stdout: fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "",
 							stderr: "",
 						};
-					} else if (command.startsWith("docker ps")) {
+					}
+					if (command.startsWith("docker ps")) {
 						return {
 							stdout:
 								state.traefikRunning.length && !state.traefikRunning.shift()

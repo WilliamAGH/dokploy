@@ -258,10 +258,7 @@ describe("initializeStandaloneTraefik network address", () => {
 
 			await initializeStandaloneTraefik({ serverId: "server" });
 
-			expect(attachedAddresses(fake.created)).toEqual([
-				"10.0.1.254",
-				"dynamic",
-			]);
+			expect(attachedAddresses(fake.created)).toEqual(["10.0.1.254"]);
 		},
 	);
 
