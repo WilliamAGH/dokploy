@@ -11,6 +11,7 @@
 		"dokploy:build": "pnpm --filter=./apps/dokploy run build",
 		"dokploy:start": "pnpm --filter=./apps/dokploy run start",
 		"test": "pnpm --filter=./apps/dokploy run test",
+		"test:real": "pnpm --filter=./apps/dokploy run test:real",
 		"server:script": "pnpm --filter=server run switch:dev",
 		"server:dev": "pnpm --filter=server run dev",
 		"server:build": "pnpm --filter=server run build",
@@ -26,13 +27,13 @@
 		"@biomejs/biome": "2.5.7",
 		"@types/node": "^24.4.0",
 		"dotenv": "16.4.5",
-		"esbuild": "0.20.2",
+		"esbuild": "0.25.0",
 		"lint-staged": "^15.5.2",
 		"tsx": "4.22.4"
 	},
 	"packageManager": "pnpm@12.3.4",
 	"engines": {
-		"node": "^24.4.0",
+		"node": "^24.22.1",
 		"pnpm": ">=12.3.4"
 	},
 	"lint-staged": {

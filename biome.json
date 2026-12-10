@@ -11,10 +11,13 @@
 			"**",
 			"!**/drizzle",
 			"!packages/server/package.json",
+			"!packages/server/src/utils/digitalocean-api.ts",
+			"!**/routeTree.gen.ts",
 			"!!**/.next",
 			"!!**/node_modules",
 			"!!**/.docker",
-			"!!**/dist"
+			"!!**/dist",
+			"!!**/dist-server"
 		],
 		"maxSize": 2097152
 	},

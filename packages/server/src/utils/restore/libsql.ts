@@ -4,9 +4,13 @@ import type { Libsql } from "@dokploy/server/services/libsql";
 import { quote } from "shell-quote";
 import type { z } from "zod";
 import { toBackupExecutionError } from "../backups/failure";
-import { getS3Flags, getServiceContainerCommand } from "../backups/utils";
+import {
+	getDownloadRemote,
+	getRcloneFlags,
+	getServiceContainerCommand,
+	withS3Credentials,
+} from "../backups/utils";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import { toRestoreScript } from "./utils";
 
 export const restoreLibsqlBackup = async (
 	libsql: Libsql,
@@ -17,10 +21,8 @@ export const restoreLibsqlBackup = async (
 	try {
 		const { appName, serverId } = libsql;
 
-		const rcloneFlags = getS3Flags(destination);
-		const bucketPath = `:s3:${destination.bucket}`;
-
-		const backupPath = `${bucketPath}/${backupInput.backupFile}`;
+		const backupPath = getDownloadRemote(destination, backupInput.backupFile);
+		const rcloneFlags = getRcloneFlags(destination, backupPath);
 
 		const rcloneCommand = `rclone cat ${rcloneFlags.join(" ")} ${quote([backupPath])}`;
 
@@ -32,10 +34,15 @@ export const restoreLibsqlBackup = async (
 		emit("Starting restore...");
 		emit(`Restoring libsql from ${backupInput.backupFile}`);
 
+		const restoreScript = withS3Credentials(
+			destination,
+			`set -o pipefail;\n${command}`,
+			backupPath,
+		);
 		if (serverId) {
-			await execAsyncRemote(serverId, toRestoreScript(destination, command));
+			await execAsyncRemote(serverId, restoreScript);
 		} else {
-			await execAsync(toRestoreScript(destination, command), {
+			await execAsync(restoreScript, {
 				shell: "/bin/bash",
 			});
 		}

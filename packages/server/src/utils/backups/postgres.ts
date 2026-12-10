@@ -3,34 +3,45 @@ import {
 	createDeploymentBackup,
 	updateDeploymentStatus,
 } from "@dokploy/server/services/deployment";
-import { findDestinationById } from "@dokploy/server/services/destination";
+import { findDestinationByIdForOrganization } from "@dokploy/server/services/destination";
 import { findEnvironmentById } from "@dokploy/server/services/environment";
 import type { Postgres } from "@dokploy/server/services/postgres";
 import { findProjectById } from "@dokploy/server/services/project";
 import { sendDatabaseBackupNotifications } from "../notifications/database-backup";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
 import { logBackupFailure, toBackupExecutionError } from "./failure";
-import { getBackupCommand, getBackupTimestamp, normalizeS3Path } from "./utils";
+import {
+	getBackupCommand,
+	getBackupFileName,
+	getBackupFolder,
+	getUploadRemote,
+} from "./utils";
 
 export const runPostgresBackup = async (
 	postgres: Postgres,
 	backup: BackupSchedule,
 ) => {
-	const { name, environmentId, appName } = postgres;
+	const { name, environmentId } = postgres;
 	const environment = await findEnvironmentById(environmentId);
 	const project = await findProjectById(environment.projectId);
+	const destination = await findDestinationByIdForOrganization(
+		backup.destinationId,
+		project.organizationId,
+	);
 
 	const deployment = await createDeploymentBackup({
 		backupId: backup.backupId,
 		title: "Initializing Backup",
 		description: "Initializing Backup",
 	});
-	const { prefix } = backup;
-	const destination = await findDestinationById(backup.destinationId);
-	const backupFileName = `${getBackupTimestamp()}.sql.gz`;
-	const bucketDestination = `${appName}/${normalizeS3Path(prefix)}${backupFileName}`;
+	const backupFileName = getBackupFileName(
+		backup.customName,
+		"sql.gz",
+		backup.appName,
+	);
+	const bucketDestination = `${getBackupFolder(backup)}${backupFileName}`;
 	try {
-		const rcloneDestination = `:s3:${destination.bucket}/${bucketDestination}`;
+		const rcloneDestination = getUploadRemote(destination, bucketDestination);
 		const backupCommand = getBackupCommand(
 			backup,
 			destination,

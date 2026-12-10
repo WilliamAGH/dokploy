@@ -7,6 +7,7 @@ import {
 	loadOrCreateConfigRemote,
 	removeTraefikConfig,
 	removeTraefikConfigRemote,
+	withTraefikConfigLock,
 	writeTraefikConfig,
 	writeTraefikConfigRemote,
 } from "./application";
@@ -94,7 +95,20 @@ export const manageDomain = async (app: ApplicationNested, domain: Domain) => {
 		assertMultiIngressSupported(app, domain, targets.length);
 	}
 	for (const target of targets) {
-		await manageDomainOnServer(target, domain);
+		await withTraefikConfigLock(target.appName, target.serverId, () =>
+			manageDomainOnServer(target, domain),
+		);
+	}
+};
+
+export const removeDomain = async (
+	application: ApplicationNested,
+	uniqueKey: number,
+) => {
+	for (const target of ingressTargets(application)) {
+		await withTraefikConfigLock(target.appName, target.serverId, () =>
+			removeDomainOnServer(target, uniqueKey),
+		);
 	}
 };
 
@@ -167,24 +181,12 @@ const manageDomainOnServer = async (app: ApplicationNested, domain: Domain) => {
 	}
 
 	await createPathMiddlewares(app, domain);
-	// SSO forward-auth: writes the per-app forwardAuth + errors middlewares (the
-	// /oauth2/* router lives on the central auth domain, not here). No-op unless
-	// the domain links a provider and the org has an auth domain configured.
 	await createForwardAuthMiddleware(app, domain);
 
 	if (app.serverId) {
 		await writeTraefikConfigRemote(config, appName, app.serverId);
 	} else {
 		writeTraefikConfig(config, appName);
-	}
-};
-
-export const removeDomain = async (
-	application: ApplicationNested,
-	uniqueKey: number,
-) => {
-	for (const target of ingressTargets(application)) {
-		await removeDomainOnServer(target, uniqueKey);
 	}
 };
 
@@ -242,7 +244,7 @@ const removeDomainOnServer = async (
  * Traefik requires domain names in ASCII format, so non-ASCII characters
  * must be converted (e.g., "тест.рф" → "xn--e1aybc.xn--p1ai").
  */
-const toPunycode = (host: string): string => {
+export const toPunycode = (host: string): string => {
 	try {
 		return new URL(`http://${host}`).hostname;
 	} catch {

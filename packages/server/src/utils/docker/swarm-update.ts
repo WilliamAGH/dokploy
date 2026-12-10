@@ -36,6 +36,12 @@ type WaitForSwarmServiceUpdateOptions = {
 	nowFn?: () => number;
 };
 
+export type UpdateSwarmServiceOptions = {
+	withServiceMutation?: (
+		mutate: () => Promise<true>,
+	) => Promise<true | undefined>;
+};
+
 const failedUpdateStates = new Set([
 	"paused",
 	"rollback_paused",
@@ -87,21 +93,12 @@ export const waitForSwarmServiceUpdate = async (
 			lastState = state ?? "pending";
 			const currentOperationStartedAt = inspect.UpdateStatus?.StartedAt;
 
-			let rollbackFailure: string | undefined;
 			if (!operationStartedAt) {
 				const isExpectedUpdate = serviceMatchesOperation(
 					inspect,
 					expectedOperation,
 				);
-				if (state?.startsWith("rollback_")) {
-					rollbackFailure = await getLatestTaskFailure(
-						docker,
-						service.id,
-						expectedOperation,
-						remainingTimeoutMs,
-					);
-				}
-				const isExpectedRollback = Boolean(rollbackFailure);
+				const isExpectedRollback = Boolean(state?.startsWith("rollback_"));
 
 				if (!isExpectedUpdate && !isExpectedRollback) {
 					throw new Error(
@@ -120,12 +117,12 @@ export const waitForSwarmServiceUpdate = async (
 			}
 
 			if (state && failedUpdateStates.has(state)) {
-				rollbackFailure ??= await getLatestTaskFailure(
+				const rollbackFailure = await getLatestTaskFailure(
 					docker,
 					service.id,
 					expectedOperation,
 					remainingTimeoutMs,
-				);
+				).catch(() => undefined);
 				const summary =
 					state === "rollback_completed"
 						? "Swarm service update rolled back"
@@ -155,6 +152,14 @@ export const waitForSwarmServiceUpdate = async (
 				if (failedTask) {
 					throw new Error(
 						`Swarm service task failed: ${getTaskFailure(failedTask)}`,
+					);
+				}
+				const unscheduledTask = tasks.find(
+					(task) => task.Status?.State === "pending" && task.Status?.Err,
+				);
+				if (unscheduledTask) {
+					throw new Error(
+						`Swarm could not start the new version: ${unscheduledTask.Status?.Err}. Lower the memory/CPU reservation or free resources on the server.`,
 					);
 				}
 				const expectedTaskCount =
@@ -247,11 +252,28 @@ const getServiceOperation = (inspect: SwarmServiceInfo, id?: string) => ({
 const getPreviousVersion = (inspect: SwarmServiceInfo) =>
 	Math.max(0, Number(inspect.Version?.Index ?? 0) - 1);
 
+const getExistingServiceLabels = (inspect: SwarmServiceInfo) =>
+	(inspect.Spec as { Labels?: Record<string, string> } | undefined)?.Labels ??
+	{};
+
 export const updateSwarmService = async (
 	docker: Dockerode,
 	serviceName: string,
 	settings: CreateServiceOptions,
-): Promise<void> => {
+	options?: UpdateSwarmServiceOptions,
+): Promise<false | undefined> => {
+	const runMutation = async (mutate: () => Promise<void>) => {
+		if (!options?.withServiceMutation) {
+			await mutate();
+			return true;
+		}
+		const applied = await options.withServiceMutation(async () => {
+			await mutate();
+			return true as const;
+		});
+		return applied === true;
+	};
+
 	const service = docker.getService(serviceName);
 	let inspect: SwarmServiceInfo;
 	try {
@@ -267,9 +289,12 @@ export const updateSwarmService = async (
 				...settings,
 				abortSignal: getDockerRequestSignal(),
 			};
-			await (settings.authconfig
-				? docker.createService(settings.authconfig, createSettings)
-				: docker.createService(createSettings));
+			const applied = await runMutation(async () => {
+				await (settings.authconfig
+					? docker.createService(settings.authconfig, createSettings)
+					: docker.createService(createSettings));
+			});
+			if (!applied) return false;
 		} catch (createError) {
 			try {
 				inspect = (await inspectService(service)) as SwarmServiceInfo;
@@ -329,15 +354,22 @@ export const updateSwarmService = async (
 		id: operationId,
 	};
 	try {
-		await service.update({
-			abortSignal: getDockerRequestSignal(),
-			version: previousVersion,
-			...settings,
-			TaskTemplate: {
-				...settings.TaskTemplate,
-				ForceUpdate: expectedOperation.forceUpdate,
-			},
+		const applied = await runMutation(async () => {
+			await service.update({
+				abortSignal: getDockerRequestSignal(),
+				version: previousVersion,
+				...settings,
+				// Dokploy sets no service-level labels of its own. A service update
+				// replaces the whole spec, so labels added outside Dokploy (e.g.
+				// traefik.* for the Swarm provider) are dropped unless carried over.
+				Labels: settings.Labels ?? getExistingServiceLabels(inspect),
+				TaskTemplate: {
+					...settings.TaskTemplate,
+					ForceUpdate: expectedOperation.forceUpdate,
+				},
+			});
 		});
+		if (!applied) return false;
 	} catch (error) {
 		let current: SwarmServiceInfo;
 		try {

@@ -1,11 +1,14 @@
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { paths } from "@dokploy/server/constants";
 import { findComposeById } from "@dokploy/server/services/compose";
 import { findDestinationById } from "@dokploy/server/services/destination";
 import type { findVolumeBackupById } from "@dokploy/server/services/volume-backups";
+import { quote } from "shell-quote";
 import {
 	getBackupTimestamp,
-	getS3Flags,
+	getRcloneFlags,
+	getUploadRemote,
 	normalizeS3Path,
 	withS3Credentials,
 } from "../backups/utils";
@@ -75,13 +78,17 @@ export const backupVolume = async (
 	volumeBackup: Awaited<ReturnType<typeof findVolumeBackupById>>,
 ) => {
 	const destination = await findDestinationById(volumeBackup.destinationId);
-	const script = await buildVolumeBackupScript(volumeBackup, destination);
-	if (!script) {
+	const result = await buildVolumeBackupScript(volumeBackup, destination);
+	if (!result) {
 		throw new Error(
 			`Stopping the service during a volume backup is not supported for ${volumeBackup.serviceType}`,
 		);
 	}
-	return withS3Credentials(destination, script);
+	return withS3Credentials(
+		destination,
+		result.script,
+		result.rcloneDestination,
+	);
 };
 
 const buildVolumeBackupScript = async (
@@ -94,25 +101,43 @@ const buildVolumeBackupScript = async (
 	const { VOLUME_BACKUPS_PATH, VOLUME_BACKUP_LOCK_PATH } = paths(!!serverId);
 	const s3AppName = getVolumeServiceAppName(volumeBackup);
 	const backupFileName = `${volumeName}-${getBackupTimestamp()}.tar`;
-	const bucketDestination = `${s3AppName}/${normalizeS3Path(prefix || "")}${backupFileName}`;
-	const rcloneFlags = getS3Flags(destination);
-	const rcloneDestination = `:s3:${destination.bucket}/${bucketDestination}`;
+	const bucketDestination = `${normalizeS3Path(prefix || "")}${s3AppName}/${backupFileName}`;
+	const rcloneDestination = getUploadRemote(destination, bucketDestination);
+	const rcloneFlags = getRcloneFlags(destination, rcloneDestination);
 	const volumeBackupPath = path.join(VOLUME_BACKUPS_PATH, volumeBackup.appName);
 
-	const rcloneCommand = `rclone copyto ${rcloneFlags.join(" ")} "${volumeBackupPath}/${backupFileName}" "${rcloneDestination}"`;
+	const archiveName = `${randomUUID()}.tar`;
+	const archivePath = path.join(volumeBackupPath, archiveName);
+	const volumePreflight = `
+	# docker run -v auto-creates a missing volume, which would upload an empty tar
+	if ! docker volume inspect ${quote([volumeName])} >/dev/null; then
+		echo ${quote([`Error: volume "${volumeName}" does not exist on this server or could not be inspected. Check the stack volume prefix (e.g. "<appName>_${volumeName}") and confirm the service is on this Swarm node.`])}
+		exit 1
+	fi
+	`;
+	const withArchiveCleanup = (command: string) => `
+		set -e
+		trap ${quote([`rm -f -- ${quote([archivePath])} || true`])} EXIT
+		(
+			${command}
+		)
+	`;
 
+	const rcloneCommand = `rclone copyto ${rcloneFlags.join(" ")} ${quote([archivePath, rcloneDestination])}`;
+
+	// GNU tar exits 1 when a file changes while being read, which is expected on a live volume
 	const backupCommand = `
 	set -e
 	echo "Volume name: ${volumeName}"
 	echo "Backup file name: ${backupFileName}"
 	echo "Turning off volume backup: ${turnOff ? "Yes" : "No"}"
 	echo "Starting volume backup" 
-	echo "Dir: ${volumeBackupPath}"
+	echo ${quote([`Dir: ${volumeBackupPath}`])}
     docker run --rm \
-  -v ${volumeName}:/volume_data \
-  -v ${volumeBackupPath}:/backup \
+  -v ${quote([`${volumeName}:/volume_data`])} \
+  -v ${quote([`${volumeBackupPath}:/backup`])} \
   ubuntu \
-  bash -c '${createVolumeArchiveCommand(backupFileName)}'
+  bash -c '${createVolumeArchiveCommand(archiveName)}'
   echo "Volume backup done ✅"
   `;
 
@@ -124,16 +149,17 @@ const buildVolumeBackupScript = async (
     exit $UPLOAD_STATUS
   }
   echo "Upload to S3 done ✅"
-  echo "Cleaning up local backup file..."
-  rm "${volumeBackupPath}/${backupFileName}"
-  echo "Local backup file cleaned up ✅"
   `;
 
 	if (!turnOff) {
-		return `
-		${backupCommand}
-		${uploadCommand}
-		`;
+		return {
+			rcloneDestination,
+			script: withArchiveCleanup(`
+			${volumePreflight}
+			${backupCommand}
+			${uploadCommand}
+		`),
+		};
 	}
 
 	const serviceLockId =
@@ -146,7 +172,7 @@ const buildVolumeBackupScript = async (
 	const lockWrapper = (body: string) => `
 		set -e
 
-		LOCK_PATH="${lockPath}"
+		LOCK_PATH=${quote([lockPath])}
 
 		echo "Waiting for volume backup lock: $LOCK_PATH"
 
@@ -164,33 +190,32 @@ const buildVolumeBackupScript = async (
 
 		echo "Volume backup lock acquired"
 
+		${volumePreflight}
 		${body}
 
 		echo "Volume backup lock released"
 	`;
 
-	console.log(
-		lockWrapper(`
-		echo "Volume backup lock acquired"
-		echo "Volume backup lock released"
-	`),
-	);
-
 	if (serviceType === "application") {
-		return lockWrapper(
-			createRestartSafeBackupCommand({
-				stopCommand: `
+		return {
+			rcloneDestination,
+			script: withArchiveCleanup(
+				lockWrapper(
+					createRestartSafeBackupCommand({
+						stopCommand: `
 				echo "Stopping application to 0 replicas"
 				ACTUAL_REPLICAS=$(docker service inspect ${volumeBackup.application?.appName} --format "{{.Spec.Mode.Replicated.Replicas}}")
 				echo "Actual replicas: $ACTUAL_REPLICAS"
 				docker service update --replicas=0 ${volumeBackup.application?.appName}`,
-				backupCommand,
-				startCommand: `
+						backupCommand,
+						startCommand: `
 				echo "Starting application to $ACTUAL_REPLICAS replicas"
 				docker service update --replicas=$ACTUAL_REPLICAS --with-registry-auth ${volumeBackup.application?.appName}`,
-				uploadCommand,
-			}),
-		);
+						uploadCommand,
+					}),
+				),
+			),
+		};
 	}
 	if (serviceType === "compose") {
 		const compose = await findComposeById(
@@ -199,21 +224,28 @@ const buildVolumeBackupScript = async (
 		let stopCommand = "";
 		let startCommand = "";
 
+		const serviceName = quote([
+			`${compose.appName}_${volumeBackup.serviceName}`,
+		]);
+		const serviceLabel = quote([
+			`label=com.docker.compose.service=${volumeBackup.serviceName}`,
+		]);
+
 		if (compose.composeType === "stack") {
 			stopCommand = `
 			echo "Stopping compose to 0 replicas"
-			echo "Service name: ${compose.appName}_${volumeBackup.serviceName}"
-            ACTUAL_REPLICAS=$(docker service inspect ${compose.appName}_${volumeBackup.serviceName} --format "{{.Spec.Mode.Replicated.Replicas}}")
+			echo ${quote([`Service name: ${compose.appName}_${volumeBackup.serviceName}`])}
+            ACTUAL_REPLICAS=$(docker service inspect ${serviceName} --format "{{.Spec.Mode.Replicated.Replicas}}")
             echo "Actual replicas: $ACTUAL_REPLICAS"
-            docker service update --replicas=0 ${compose.appName}_${volumeBackup.serviceName}`;
+            docker service update --replicas=0 ${serviceName}`;
 
 			startCommand = `
 			echo "Starting compose to $ACTUAL_REPLICAS replicas"
-			docker service update --replicas=$ACTUAL_REPLICAS --with-registry-auth ${compose.appName}_${volumeBackup.serviceName}`;
+			docker service update --replicas=$ACTUAL_REPLICAS --with-registry-auth ${serviceName}`;
 		} else {
 			stopCommand = `
 			echo "Stopping compose container"
-            ID=$(docker ps -q --filter "label=com.docker.compose.project=${compose.appName}" --filter "label=com.docker.compose.service=${volumeBackup.serviceName}")
+            ID=$(docker ps -q --filter "label=com.docker.compose.project=${compose.appName}" --filter ${serviceLabel})
             docker stop $ID`;
 
 			startCommand = `
@@ -222,13 +254,18 @@ const buildVolumeBackupScript = async (
 			echo "Compose container started"
 			`;
 		}
-		return lockWrapper(
-			createRestartSafeBackupCommand({
-				stopCommand,
-				backupCommand,
-				startCommand,
-				uploadCommand,
-			}),
-		);
+		return {
+			rcloneDestination,
+			script: withArchiveCleanup(
+				lockWrapper(
+					createRestartSafeBackupCommand({
+						stopCommand,
+						backupCommand,
+						startCommand,
+						uploadCommand,
+					}),
+				),
+			),
+		};
 	}
 };

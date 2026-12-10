@@ -17,6 +17,7 @@ import { cloneGitlabRepository } from "../providers/gitlab";
 import { getCreateComposeFileCommand } from "../providers/raw";
 import { randomizeDeployableSpecificationFile } from "./collision";
 import { randomizeSpecificationFile } from "./compose";
+import { buildDokployLabels } from "./dokploy-labels";
 import type {
 	ComposeSpecification,
 	DefinitionsService,
@@ -57,7 +58,12 @@ export const getComposePath = (compose: Compose) => {
 		path = composePath;
 	}
 
-	return join(COMPOSE_PATH, appName, "code", path);
+	const codePath = join(COMPOSE_PATH, appName, "code");
+	const composePathResolved = join(codePath, path);
+	if (!composePathResolved.startsWith(`${codePath}/`)) {
+		throw new Error("Invalid compose path");
+	}
+	return composePathResolved;
 };
 
 export const loadDockerCompose = async (
@@ -69,6 +75,7 @@ export const loadDockerCompose = async (
 		const yamlStr = readFileSync(path, "utf8");
 		const parsedConfig = parse(yamlStr, {
 			maxAliasCount: 10000,
+			merge: true,
 		}) as ComposeSpecification;
 		return parsedConfig;
 	}
@@ -85,7 +92,7 @@ export const loadDockerComposeRemote = async (
 		}
 		const { stdout, stderr } = await execAsyncRemote(
 			compose.serverId,
-			`cat ${path}`,
+			`cat ${quote([path])}`,
 		);
 
 		if (stderr) {
@@ -94,6 +101,7 @@ export const loadDockerComposeRemote = async (
 		if (!stdout) return null;
 		const parsedConfig = parse(stdout, {
 			maxAliasCount: 10000,
+			merge: true,
 		}) as ComposeSpecification;
 		return parsedConfig;
 	} catch {
@@ -111,7 +119,7 @@ export const readComposeFile = async (compose: Compose) => {
 };
 
 export const writeDomainsToCompose = async (
-	compose: Compose,
+	compose: ComposeWithMetadata,
 	domains: Domain[],
 ) => {
 	try {
@@ -127,7 +135,7 @@ exit 1;
 
 		const composeString = stringify(composeConverted, { lineWidth: 1000 });
 		const encodedContent = encodeBase64(composeString);
-		return `echo "${encodedContent}" | base64 -d > "${path}";`;
+		return `echo "${encodedContent}" | base64 -d > ${quote([path])};`;
 	} catch (error) {
 		const message =
 			error instanceof Error ? error.message : String(error ?? "");
@@ -163,6 +171,7 @@ export const applyComposeFilePatch = async (
 	try {
 		const parsed = parse(composeFilePatch.content, {
 			maxAliasCount: 10000,
+			merge: true,
 		}) as ComposeSpecification;
 		return parsed ?? null;
 	} catch {
@@ -196,8 +205,73 @@ const removeDomainLabels = (
 	return labels;
 };
 
+type ComposeWithMetadata = Compose & {
+	environment?: {
+		environmentId: string;
+		name: string;
+		projectId: string;
+		project?: { name: string; organizationId: string };
+	};
+};
+
+const applyDokployLabelsToCompose = (
+	result: ComposeSpecification,
+	compose: ComposeWithMetadata,
+) => {
+	const { environment } = compose;
+	if (!environment?.project) return;
+
+	for (const [serviceName, service] of Object.entries(result.services ?? {})) {
+		if (!service) continue;
+		const metadataLabels = buildDokployLabels({
+			organizationId: environment.project.organizationId,
+			projectId: environment.projectId,
+			projectName: environment.project.name,
+			environmentId: environment.environmentId,
+			environmentName: environment.name,
+			applicationId: compose.composeId,
+			applicationName: compose.name,
+			serviceName,
+		});
+		// docker compose interpolates `$` in the file, so user-typed names need `$$` to stay literal.
+		const dokployLabels = Object.fromEntries(
+			Object.entries(metadataLabels).map(([key, value]) => [
+				key,
+				value.replaceAll("$", () => "$$"),
+			]),
+		);
+
+		service.labels = mergeDokployLabels(service.labels, dokployLabels);
+		if (compose.composeType === "docker-compose") {
+			continue;
+		}
+		if (!service.deploy) {
+			service.deploy = {};
+		}
+		service.deploy.labels = mergeDokployLabels(
+			service.deploy.labels,
+			dokployLabels,
+		);
+	}
+};
+
+const mergeDokployLabels = (
+	current: DefinitionsService["labels"],
+	dokployLabels: Record<string, string>,
+): DefinitionsService["labels"] => {
+	if (current && !Array.isArray(current)) {
+		return { ...current, ...dokployLabels };
+	}
+	const entries = Object.entries(dokployLabels);
+	const keys = new Set(entries.map(([key]) => key));
+	const kept = (current ?? []).filter(
+		(label) => !keys.has(label.slice(0, label.indexOf("="))),
+	);
+	return [...kept, ...entries.map(([key, value]) => `${key}=${value}`)];
+};
+
 export const addDomainToCompose = async (
-	compose: Compose,
+	compose: ComposeWithMetadata,
 	domains: Domain[],
 ) => {
 	const { appName } = compose;
@@ -207,6 +281,7 @@ export const addDomainToCompose = async (
 	if (compose.sourceType === "raw") {
 		result = parse(compose.composeFile, {
 			maxAliasCount: 10000,
+			merge: true,
 		}) as ComposeSpecification;
 	} else if (compose.serverId) {
 		result = await loadDockerComposeRemote(compose);
@@ -250,8 +325,16 @@ export const addDomainToCompose = async (
 		}
 	}
 
-	for (const domain of domains.filter((d) => d.enabled)) {
+	for (const domain of domains) {
 		const { serviceName, https } = domain;
+		if (!domain.enabled) {
+			// Disabling only drops routing; the service may still talk to others over dokploy-network.
+			const service = serviceName ? result.services?.[serviceName] : undefined;
+			if (service && !service.network_mode && !compose.isolatedDeployment) {
+				service.networks = addDokployNetworkToService(service.networks);
+			}
+			continue;
+		}
 		if (!serviceName) {
 			throw new Error(`Domain "${domain.host}" is missing a service name`);
 		}
@@ -326,6 +409,8 @@ export const addDomainToCompose = async (
 		}
 	}
 
+	applyDokployLabelsToCompose(result, compose);
+
 	const injectedNetworkNames = await applyServiceNetworks(result, compose);
 
 	if (!compose.isolatedDeployment) {
@@ -356,6 +441,38 @@ export const applyServiceNetworks = async (
 	for (const config of serviceNetworks) {
 		const service = result.services?.[config.serviceName];
 		if (!service) continue;
+
+		if (
+			config.attachDokployNetwork &&
+			!config.detachDokployNetwork &&
+			!compose.isolatedDeployment
+		) {
+			if (service.network_mode) {
+				throw new Error(
+					`Cannot attach service "${config.serviceName}" to dokploy-network while network_mode is configured`,
+				);
+			}
+			const existing = result.networks?.["dokploy-network"];
+			const legacyExternalName =
+				typeof existing?.external === "object"
+					? existing.external.name
+					: undefined;
+			if (
+				Object.hasOwn(result.networks ?? {}, "dokploy-network") &&
+				(!existing?.external ||
+					(existing.name && existing.name !== "dokploy-network") ||
+					(legacyExternalName && legacyExternalName !== "dokploy-network"))
+			) {
+				throw new Error(
+					`Cannot attach service "${config.serviceName}" to dokploy-network because the Compose file defines that name for a different network`,
+				);
+			}
+			service.networks = addDokployNetworkToService(
+				service.networks,
+				"dokploy-network",
+				Object.keys(service.networks ?? {}).length === 0,
+			);
+		}
 
 		for (const networkId of config.networkIds) {
 			const match = networks.find((n) => n.networkId === networkId);
@@ -513,6 +630,7 @@ export const createDomainLabels = (
 export const addDokployNetworkToService = (
 	networkService: DefinitionsService["networks"],
 	networkName = "dokploy-network",
+	includeDefault = true,
 ) => {
 	let networks = networkService;
 	const network = networkName;
@@ -525,14 +643,14 @@ export const addDokployNetworkToService = (
 		if (!networks.includes(network)) {
 			networks.push(network);
 		}
-		if (!networks.includes(defaultNetwork)) {
+		if (includeDefault && !networks.includes(defaultNetwork)) {
 			networks.push(defaultNetwork);
 		}
 	} else if (networks && typeof networks === "object") {
 		if (!(network in networks)) {
 			networks[network] = {};
 		}
-		if (!(defaultNetwork in networks)) {
+		if (includeDefault && !(defaultNetwork in networks)) {
 			networks[defaultNetwork] = {};
 		}
 	}

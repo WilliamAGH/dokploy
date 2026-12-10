@@ -723,6 +723,63 @@ describe("updateSwarmService", () => {
 			}),
 		);
 	});
+
+	it("keeps service-level labels added outside Dokploy on update", async () => {
+		const externalLabels = {
+			"traefik.enable": "true",
+			"traefik.http.routers.app-web.rule": "Host(`app.example.com`)",
+		};
+		const swarmService = service([
+			{
+				Spec: {
+					Labels: externalLabels,
+					TaskTemplate: { ForceUpdate: 2 },
+				},
+				Version: { Index: 7 },
+			},
+			{
+				Spec: {
+					Labels: externalLabels,
+					TaskTemplate: { ForceUpdate: 3 },
+				},
+				UpdateStatus: { State: "completed", StartedAt: "operation-1" },
+				Version: { Index: 8 },
+			},
+		]);
+		const docker = {
+			getService: vi.fn(() => swarmService),
+			listTasks: vi.fn(async () => [task("running", 3)]),
+		} as unknown as DockerClient;
+
+		await updateSwarmService(docker, "test-service", settings());
+
+		expect(swarmService.update).toHaveBeenCalledWith(
+			expect.objectContaining({ Labels: externalLabels }),
+		);
+	});
+
+	it("skips mutation and returns false when withServiceMutation returns undefined", async () => {
+		const swarmService = service([
+			{
+				Spec: { TaskTemplate: { ForceUpdate: 2 } },
+				Version: { Index: 7 },
+			},
+		]);
+		const docker = {
+			getService: vi.fn(() => swarmService),
+			listTasks: vi.fn(),
+		} as unknown as DockerClient;
+
+		const result = await updateSwarmService(
+			docker,
+			"test-service",
+			settings(),
+			{ withServiceMutation: async () => undefined },
+		);
+
+		expect(result).toBe(false);
+		expect(swarmService.update).not.toHaveBeenCalled();
+	});
 });
 
 describe("waitForSwarmServiceUpdate", () => {
@@ -849,6 +906,193 @@ describe("waitForSwarmServiceUpdate", () => {
 		).rejects.toThrow(
 			"Swarm service update rolled back: rollback completed. Latest task failure: task: unhealthy container",
 		);
+	});
+
+	it("reports a rollback seen on the first poll when task lookup fails", async () => {
+		const swarmService = service([
+			{
+				Version: { Index: 12 },
+				Spec: { TaskTemplate: { ForceUpdate: 3 } },
+				UpdateStatus: {
+					State: "rollback_completed",
+					Message: "rollback completed",
+					StartedAt: "operation-1",
+				},
+			},
+		]);
+		const docker = {
+			listTasks: vi.fn(async () => {
+				throw new Error("task lookup failed");
+			}),
+		} as unknown as DockerClient;
+
+		await expect(
+			waitForSwarmServiceUpdate(
+				docker,
+				swarmService as unknown as DockerService,
+				{
+					expectedForceUpdate: 4,
+					previousVersion: 10,
+					timeoutMs: 1_000,
+				},
+			),
+		).rejects.toThrow(/^Swarm service update rolled back: rollback completed$/);
+	});
+
+	it("reports a rollback seen on the first poll without a failed task", async () => {
+		const swarmService = service([
+			{
+				Version: { Index: 12 },
+				Spec: { TaskTemplate: { ForceUpdate: 3 } },
+				UpdateStatus: {
+					State: "rollback_completed",
+					Message: "rollback completed",
+					StartedAt: "operation-1",
+				},
+			},
+		]);
+		const docker = {
+			listTasks: vi.fn(async () => [
+				{
+					Version: { Index: 20 },
+					Spec: { ForceUpdate: 4 },
+					Status: { State: "complete", ContainerStatus: { ExitCode: 0 } },
+				},
+			]),
+		} as unknown as DockerClient;
+
+		await expect(
+			waitForSwarmServiceUpdate(
+				docker,
+				swarmService as unknown as DockerService,
+				{
+					expectedForceUpdate: 4,
+					previousVersion: 10,
+					timeoutMs: 1_000,
+				},
+			),
+		).rejects.toThrow(/^Swarm service update rolled back: rollback completed$/);
+	});
+
+	it("reports a paused update even when task lookup fails", async () => {
+		const swarmService = service([
+			{
+				Version: { Index: 11 },
+				Spec: { TaskTemplate: { ForceUpdate: 4 } },
+				UpdateStatus: {
+					State: "paused",
+					Message: "update paused",
+					StartedAt: "operation-1",
+				},
+			},
+		]);
+		const docker = {
+			listTasks: vi.fn(async () => {
+				throw new Error("task lookup failed");
+			}),
+		} as unknown as DockerClient;
+
+		await expect(
+			waitForSwarmServiceUpdate(
+				docker,
+				swarmService as unknown as DockerService,
+				{
+					expectedForceUpdate: 4,
+					previousVersion: 10,
+					timeoutMs: 1_000,
+				},
+			),
+		).rejects.toThrow("Swarm service update paused: update paused");
+	});
+
+	it("rejects a terminal state from a concurrent service update", async () => {
+		const swarmService = service([
+			{
+				Version: { Index: 11 },
+				Spec: { TaskTemplate: { ForceUpdate: 4 } },
+				UpdateStatus: { State: "updating", StartedAt: "operation-1" },
+			},
+			{
+				Version: { Index: 12 },
+				Spec: { TaskTemplate: { ForceUpdate: 5 } },
+				UpdateStatus: { State: "completed", StartedAt: "operation-2" },
+			},
+		]);
+		const docker = { listTasks: vi.fn() } as unknown as DockerClient;
+
+		await expect(
+			waitForSwarmServiceUpdate(
+				docker,
+				swarmService as unknown as DockerService,
+				{
+					expectedForceUpdate: 4,
+					pollIntervalMs: 1,
+					previousVersion: 10,
+					sleepFn: async () => undefined,
+					timeoutMs: 1_000,
+				},
+			),
+		).rejects.toThrow(
+			"Swarm service update was superseded by another operation",
+		);
+	});
+
+	it("rejects another update in progress on the first poll", async () => {
+		const swarmService = service([
+			{
+				Version: { Index: 12 },
+				Spec: { TaskTemplate: { ForceUpdate: 5 } },
+				UpdateStatus: { State: "updating", StartedAt: "operation-2" },
+			},
+		]);
+		const docker = { listTasks: vi.fn() } as unknown as DockerClient;
+
+		await expect(
+			waitForSwarmServiceUpdate(
+				docker,
+				swarmService as unknown as DockerService,
+				{
+					expectedForceUpdate: 4,
+					previousVersion: 10,
+					timeoutMs: 1_000,
+				},
+			),
+		).rejects.toThrow(
+			"Swarm service update was superseded by another operation",
+		);
+		expect(docker.listTasks).not.toHaveBeenCalled();
+	});
+
+	it("fails fast when Swarm cannot schedule a pending task", async () => {
+		const swarmService = service([
+			{
+				Version: { Index: 11 },
+				Spec: { TaskTemplate: { ForceUpdate: 4 } },
+			},
+		]);
+		const docker = {
+			listTasks: vi.fn(async () => [
+				task(
+					"pending",
+					4,
+					undefined,
+					"no suitable node (insufficient resources on 1 node)",
+				),
+			]),
+		} as unknown as DockerClient;
+
+		await expect(
+			waitForSwarmServiceUpdate(
+				docker,
+				swarmService as unknown as DockerService,
+				{
+					expectedForceUpdate: 4,
+					expectedTaskCount: 1,
+					previousVersion: 10,
+					timeoutMs: 1_000,
+				},
+			),
+		).rejects.toThrow(/insufficient resources/);
 	});
 
 	it("evaluates only the latest task in each replica slot", async () => {

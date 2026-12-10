@@ -2,20 +2,11 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { domainToASCII } from "node:url";
+import * as serverConstants from "@dokploy/server/constants";
+import { quote } from "shell-quote";
 import { parse } from "yaml";
 import { z } from "zod";
-import { paths, TRAEFIK_CONTAINER_NAME_FILTER } from "../../constants";
-import { findServerById } from "../../services/server";
-import {
-	getDockerResourceType,
-	reconnectServicesToTraefik,
-} from "../../services/settings";
-import {
-	execAsync,
-	execAsyncRemote,
-	sleep,
-	writeFileRemote,
-} from "../process/execAsync";
+import * as execProcess from "../process/execAsync";
 import type { MainTraefikConfig } from "./types";
 
 export const prunedAcmeEntrySchema = z.object({
@@ -282,7 +273,9 @@ export const planAcmePrune = (
 };
 
 const runHost = (command: string, serverId?: string) =>
-	serverId ? execAsyncRemote(serverId, command) : execAsync(command);
+	serverId
+		? execProcess.execAsyncRemote(serverId, command)
+		: execProcess.execAsync(command);
 
 const readHostFile = async (
 	filePath: string,
@@ -291,7 +284,7 @@ const readHostFile = async (
 	if (!serverId) {
 		return fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : null;
 	}
-	const { stdout } = await execAsyncRemote(
+	const { stdout } = await execProcess.execAsyncRemote(
 		serverId,
 		`if [ -f ${shellLiteral(filePath)} ]; then cat ${shellLiteral(filePath)}; else printf '__DOKPLOY_MISSING_FILE__'; fi`,
 	);
@@ -303,7 +296,7 @@ const writeHostAcmeAtomic = async (
 	content: string,
 	serverId?: string,
 ): Promise<void> => {
-	const { MAIN_TRAEFIK_PATH } = paths(Boolean(serverId));
+	const { MAIN_TRAEFIK_PATH } = serverConstants.paths(Boolean(serverId));
 	// Stage outside dynamic/ so Traefik's watcher never observes a partial write, and create
 	// the temp file with mode 0600 before writing private keys so they are never world-readable.
 	const stageDir = filePath.startsWith(`${MAIN_TRAEFIK_PATH}/`)
@@ -325,19 +318,19 @@ const writeHostAcmeAtomic = async (
 		return;
 	}
 	try {
-		await execAsyncRemote(
+		await execProcess.execAsyncRemote(
 			serverId,
 			`install -m 600 /dev/null ${shellLiteral(tmpPath)}`,
 		);
-		await writeFileRemote(serverId, tmpPath, content);
-		await execAsyncRemote(
+		await execProcess.writeFileRemote(serverId, tmpPath, content);
+		await execProcess.execAsyncRemote(
 			serverId,
 			`chmod 600 ${shellLiteral(tmpPath)} && mv -f ${shellLiteral(tmpPath)} ${shellLiteral(filePath)}`,
 		);
 	} catch (error) {
-		await execAsyncRemote(serverId, `rm -f ${shellLiteral(tmpPath)}`).catch(
-			() => {},
-		);
+		await execProcess
+			.execAsyncRemote(serverId, `rm -f ${shellLiteral(tmpPath)}`)
+			.catch(() => {});
 		throw error;
 	}
 };
@@ -367,13 +360,13 @@ const waitForTraefikState = async (
 	expectRunning: boolean,
 ): Promise<void> => {
 	const filter = expectRunning
-		? `--filter "${TRAEFIK_CONTAINER_NAME_FILTER}" --filter "status=running"`
-		: `--filter "${TRAEFIK_CONTAINER_NAME_FILTER}"`;
+		? `--filter "${serverConstants.TRAEFIK_CONTAINER_NAME_FILTER}" --filter "status=running"`
+		: `--filter "${serverConstants.TRAEFIK_CONTAINER_NAME_FILTER}"`;
 	const deadline = Date.now() + SWARM_WAIT_TIMEOUT_MS;
 	while (Date.now() < deadline) {
 		const { stdout } = await runHost(`docker ps -q ${filter}`, serverId);
 		if (Boolean(stdout.trim()) === expectRunning) return;
-		await sleep(SWARM_WAIT_POLL_MS);
+		await execProcess.sleep(SWARM_WAIT_POLL_MS);
 	}
 	throw new Error(
 		`Timed out waiting for dokploy-traefik container to ${expectRunning ? "start" : "stop"}`,
@@ -409,6 +402,9 @@ const withTraefikStopped = async <T>(
 	serverId: string | undefined,
 	fn: () => Promise<T>,
 ): Promise<T> => {
+	const { getDockerResourceType, reconnectServicesToTraefik } = await import(
+		"../../services/settings"
+	);
 	const resourceType = await getDockerResourceType("dokploy-traefik", serverId);
 	if (resourceType === "service") {
 		const { stdout } = await runHost(
@@ -457,14 +453,16 @@ export const pruneTraefikAcme = async (
 ): Promise<PruneTraefikAcmeResult> => {
 	const { serverId, dryRun = false, hosts } = options;
 	const lockKey = serverId
-		? await findServerById(serverId).then(
-				(s) => (s.ipAddress ? `host:${s.ipAddress}` : `server:${serverId}`),
-				() => `server:${serverId}`,
+		? await import("../../services/server").then(({ findServerById }) =>
+				findServerById(serverId).then(
+					(s) => (s.ipAddress ? `host:${s.ipAddress}` : `server:${serverId}`),
+					() => `server:${serverId}`,
+				),
 			)
 		: "local";
 
 	return await withHostLock(lockKey, async () => {
-		const { MAIN_TRAEFIK_PATH } = paths(Boolean(serverId));
+		const { MAIN_TRAEFIK_PATH } = serverConstants.paths(Boolean(serverId));
 		const rawYml = await readHostFile(
 			path.posix.join(MAIN_TRAEFIK_PATH, "traefik.yml"),
 			serverId,
@@ -472,7 +470,7 @@ export const pruneTraefikAcme = async (
 		const traefikConfig = rawYml
 			? ((parse(rawYml) as MainTraefikConfig | null) ?? null)
 			: null;
-		const rawDataCmd = `cid=$(docker ps -q --filter "${TRAEFIK_CONTAINER_NAME_FILTER}" --filter "status=running" | head -n 1); [ -n "$cid" ] || { echo "dokploy-traefik container is not running" >&2; exit 1; }; docker exec "$cid" sh -c 'if command -v wget >/dev/null 2>&1; then wget -qO- http://127.0.0.1:8080/api/rawdata; else curl -fsS http://127.0.0.1:8080/api/rawdata; fi'`;
+		const rawDataCmd = `cid=$(docker ps -q --filter "${serverConstants.TRAEFIK_CONTAINER_NAME_FILTER}" --filter "status=running" | head -n 1); [ -n "$cid" ] || { echo "dokploy-traefik container is not running" >&2; exit 1; }; docker exec "$cid" sh -c 'if command -v wget >/dev/null 2>&1; then wget -qO- http://127.0.0.1:8080/api/rawdata; else curl -fsS http://127.0.0.1:8080/api/rawdata; fi'`;
 		const { stdout: rawDataOut } = await runHost(rawDataCmd, serverId);
 		if (!rawDataOut.trim()) {
 			throw new Error("Traefik /api/rawdata returned empty output");
@@ -537,4 +535,78 @@ export const pruneTraefikAcme = async (
 			true,
 		);
 	});
+};
+
+type AcmeCertificate = { domain: { main: string; sans?: string[] | null } };
+
+type AcmeStore = {
+	letsencrypt?: { Certificates?: AcmeCertificate[] | null };
+};
+
+const certificateNames = (cert: AcmeCertificate) =>
+	[cert.domain.main, ...(cert.domain.sans ?? [])].map((name) =>
+		name.toLowerCase(),
+	);
+
+export const acmeFilePath = (serverId?: string | null) =>
+	path.join(
+		serverConstants.paths(!!serverId).DYNAMIC_TRAEFIK_PATH,
+		"acme.json",
+	);
+
+export const readAcmeFile = async (serverId?: string | null) => {
+	const file = acmeFilePath(serverId);
+	if (serverId) {
+		const { stdout } = await execProcess.execAsyncRemote(
+			serverId,
+			`cat ${quote([file])} 2>/dev/null || true`,
+		);
+		return stdout;
+	}
+	return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+};
+
+export const writeAcmeFile = async (
+	content: string,
+	serverId?: string | null,
+	file = acmeFilePath(serverId),
+) => {
+	const tmp = `${file}.tmp`;
+	if (serverId) {
+		await execProcess.execAsyncRemote(
+			serverId,
+			`cat > ${quote([tmp])} && chmod 600 ${quote([tmp])} && mv ${quote([tmp])} ${quote([file])}`,
+			undefined,
+			content,
+		);
+		return;
+	}
+	fs.writeFileSync(tmp, content);
+	fs.chmodSync(tmp, 0o600);
+	fs.renameSync(tmp, file);
+};
+
+const parseAcmeStore = (raw: string): AcmeStore | null => {
+	if (!raw.trim()) return null;
+	try {
+		return JSON.parse(raw);
+	} catch {
+		return null;
+	}
+};
+
+export const getLetsEncryptCertificates = (raw: string) =>
+	(parseAcmeStore(raw)?.letsencrypt?.Certificates ?? []).map(certificateNames);
+
+export const withoutLetsEncryptHosts = (raw: string, hosts: string[]) => {
+	const store = parseAcmeStore(raw);
+	const certificates = store?.letsencrypt?.Certificates;
+	if (!store?.letsencrypt || !certificates) return null;
+	const drop = new Set(hosts);
+	const kept = certificates.filter(
+		(cert) => !certificateNames(cert).every((name) => drop.has(name)),
+	);
+	if (kept.length === certificates.length) return null;
+	store.letsencrypt.Certificates = kept;
+	return JSON.stringify(store, null, 2);
 };

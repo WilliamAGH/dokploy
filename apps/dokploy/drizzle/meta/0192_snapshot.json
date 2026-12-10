@@ -1,5 +1,5 @@
 {
-  "id": "0c233e94-f94f-4a60-aca9-cadda3c2a460",
+  "id": "a92cac11-c5cf-404a-989f-352dfa0f5cf1",
   "prevId": "3245801b-bd78-477e-baf0-2a5f7a3a2071",
   "version": "7",
   "dialect": "postgresql",
@@ -1591,13 +1591,6 @@
           "type": "json",
           "primaryKey": false,
           "notNull": false
-        },
-        "swarmVipConnectionReuse": {
-          "name": "swarmVipConnectionReuse",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": true
         },
         "replicas": {
           "name": "replicas",
@@ -8961,7 +8954,8 @@
         "cloudflare",
         "route53",
         "porkbun",
-        "infomaniak"
+        "infomaniak",
+        "ovh"
       ]
     },
     "public.domainType": {

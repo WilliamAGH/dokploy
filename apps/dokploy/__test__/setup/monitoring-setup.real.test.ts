@@ -16,7 +16,6 @@ vi.mock("@dokploy/server/services/server", () => ({
 		name: "test-server",
 		organizationId: "test-org",
 		serverType: "deploy",
-		sshKeyId: null, // -> getRemoteDocker returns the local docker instance
 		metricsConfig: {
 			server: {
 				type: "Remote",
@@ -32,6 +31,11 @@ vi.mock("@dokploy/server/services/server", () => ({
 		},
 	}),
 }));
+
+vi.mock("@dokploy/server/utils/servers/remote-docker", async () => {
+	const { docker } = await import("@dokploy/server/constants");
+	return { getRemoteDocker: vi.fn(async () => docker) };
+});
 
 vi.mock("@dokploy/server/services/settings", () => ({
 	getDokployImageTag: vi.fn(() => "latest"),

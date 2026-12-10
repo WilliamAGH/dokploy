@@ -103,6 +103,7 @@ vi.mock("@dokploy/server/services/deployment", () => ({
 	createDeploymentPreview: vi.fn(),
 	updateDeploymentStatus: vi.fn(),
 	updateDeployment: vi.fn(),
+	writeDeploymentErrorLog: vi.fn(),
 }));
 
 vi.mock("@dokploy/server/services/github", () => ({
@@ -115,6 +116,7 @@ vi.mock("@dokploy/server/services/github", () => ({
 vi.mock("@dokploy/server/services/preview-deployment", () => ({
 	findPreviewDeploymentById: vi.fn(),
 	updatePreviewDeployment: vi.fn(),
+	withPreviewDeploymentLock: vi.fn(async (_id, run) => run()),
 }));
 
 vi.mock("@dokploy/server/utils/providers/git", async () => {
@@ -540,6 +542,7 @@ describe("deployApplication - Command Generation Tests", () => {
 			expect.objectContaining({ appName: "preview-test-app" }),
 			sourceRevision,
 			expect.any(String),
+			expect.any(Function),
 		);
 	});
 
@@ -582,6 +585,7 @@ describe("deployApplication - Command Generation Tests", () => {
 			expect.objectContaining({ appName: "preview-test-app" }),
 			sourceRevision,
 			expect.any(String),
+			expect.any(Function),
 		);
 	});
 });

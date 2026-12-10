@@ -9,6 +9,9 @@ import {
 } from "../servers/ssh-connection";
 import { ExecError } from "./ExecError";
 
+// ~2 min without replies before a silent host is treated as dead.
+export const sshKeepalive = { keepaliveInterval: 15_000, keepaliveCountMax: 8 };
+
 export class WriteFileRemoteError extends Error {
 	constructor(
 		message: string,
@@ -30,6 +33,7 @@ interface ExecOptions {
 	cwd?: string;
 	env?: NodeJS.ProcessEnv;
 	shell?: string;
+	maxBuffer?: number;
 }
 
 // The shell reads the command from fd 3, so its text, including inline
@@ -109,14 +113,12 @@ export const execAsyncStream = (
 export const execFileAsync = async (
 	command: string,
 	args: string[],
-	options: { input?: string } = {},
+	options: { input?: string; timeoutMs?: number } = {},
 ): Promise<{ stdout: string; stderr: string }> => {
-	const child = execFile(command, args);
-
-	if (options.input && child.stdin) {
-		child.stdin.write(options.input);
-		child.stdin.end();
-	}
+	const child =
+		options.timeoutMs === undefined
+			? execFile(command, args)
+			: execFile(command, args, { timeout: options.timeoutMs });
 
 	return new Promise((resolve, reject) => {
 		let stdout = "";
@@ -131,7 +133,9 @@ export const execFileAsync = async (
 		});
 
 		child.on("close", (code) => {
-			if (code === 0) {
+			if (child.killed && options.timeoutMs !== undefined) {
+				reject(new Error(`Command timed out after ${options.timeoutMs} ms`));
+			} else if (code === 0) {
 				resolve({ stdout, stderr });
 			} else {
 				reject(
@@ -141,6 +145,11 @@ export const execFileAsync = async (
 		});
 
 		child.on("error", reject);
+
+		if (options.input !== undefined && child.stdin) {
+			child.stdin.on("error", reject);
+			child.stdin.end(options.input);
+		}
 	});
 };
 
@@ -148,12 +157,17 @@ export const execAsyncRemote = async (
 	serverId: string | null,
 	command: string,
 	onData?: (data: string) => void,
+	input?: string,
 ): Promise<{ stdout: string; stderr: string }> => {
 	if (!serverId) return { stdout: "", stderr: "" };
 	const server = await findServerById(serverId);
 	if (!server.sshKeyId || !server.sshKey)
 		throw new Error("No SSH key available for this server");
 
+	// When callers supply explicit stdin (`input`), run `command` directly so
+	// stdin reaches the remote command (e.g. `docker login --password-stdin`,
+	// `cat > file`) instead of being consumed as a script by REMOTE_SCRIPT_RUNNER.
+	const hasStdin = input !== undefined;
 	let channel: ClientChannel;
 	try {
 		channel = await openExecChannel(
@@ -164,7 +178,7 @@ export const execAsyncRemote = async (
 				username: server.username,
 				privateKey: server.sshKey.privateKey,
 			},
-			REMOTE_SCRIPT_RUNNER,
+			hasStdin ? command : REMOTE_SCRIPT_RUNNER,
 		);
 	} catch (error) {
 		// ssh2 tags connection failures with `level`; a refused channel has none.
@@ -239,7 +253,7 @@ export const execAsyncRemote = async (
 				}),
 			),
 		);
-		channel.end(command);
+		channel.end(hasStdin ? input : command);
 	});
 };
 

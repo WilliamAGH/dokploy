@@ -1,1 +1,0 @@
-ALTER TABLE "application" ADD COLUMN "ingressServerIds" text[] DEFAULT ARRAY[]::text[] NOT NULL;

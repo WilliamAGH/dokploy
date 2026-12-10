@@ -30,12 +30,16 @@ vi.mock("@/utils/api", () => {
 	};
 });
 
+vi.mock("@tanstack/react-router", () => ({
+	Link: ({ children }: { children?: unknown }) => children ?? null,
+}));
+
 vi.mock(
-	"@/components/dashboard/application/advanced/cluster/modify-swarm-settings",
+	"~/components/dashboard/application/advanced/cluster/modify-swarm-settings",
 	() => ({ AddSwarmSettings: () => null }),
 );
 
-import { ShowClusterSettings } from "../../components/dashboard/application/advanced/cluster/show-cluster-settings";
+import { ShowClusterSettings } from "../../src/components/dashboard/application/advanced/cluster/show-cluster-settings";
 
 describe("backend connection reuse visibility", () => {
 	it.each([false, true])(

@@ -45,11 +45,24 @@ vi.mock("@dokploy/server/constants", async (importOriginal) => {
 vi.mock("@dokploy/server/utils/process/execAsync", () => ({
 	execAsync: vi.fn(async () => ({ stdout: "", stderr: "" })),
 	execAsyncRemote: vi.fn(async (serverId: string, command: string) => {
+		const unquote = (raw: string) => raw.replace(/^'(.*)'$/, "$1");
+		const guardedRead = command.match(/^if \[ -e (\S+) \]; then cat \1; fi$/);
+		if (guardedRead) {
+			const filePath = unquote(guardedRead[1] ?? "");
+			return {
+				stdout: remoteFiles.get(`${serverId}:${filePath}`) ?? "",
+				stderr: "",
+			};
+		}
 		const match = command.match(/^cat (\S+)/);
 		if (match) {
+			const filePath = unquote(match[1] ?? "");
 			// A real host always has middlewares.yml, so an absent file reads as an
 			// empty document, never as an empty string that parses to null.
-			return { stdout: remoteFiles.get(`${serverId}:${match[1]}`) ?? "{}" };
+			return {
+				stdout: remoteFiles.get(`${serverId}:${filePath}`) ?? "{}",
+				stderr: "",
+			};
 		}
 		if (command.startsWith("docker info")) {
 			return { stdout: `${nodeIds[serverId] ?? ""}\n`, stderr: "" };
@@ -68,7 +81,7 @@ vi.mock("@dokploy/server/utils/process/execAsync", () => ({
 		}
 		const removed = command.match(/^rm -f (\S+)/);
 		if (removed) {
-			remoteFiles.delete(`${serverId}:${removed[1]}`);
+			remoteFiles.delete(`${serverId}:${unquote(removed[1] ?? "")}`);
 		}
 		return { stdout: "", stderr: "" };
 	}),

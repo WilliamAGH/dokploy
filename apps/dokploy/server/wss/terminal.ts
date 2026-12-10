@@ -5,12 +5,13 @@ import {
 	IS_CLOUD,
 	validateRequest,
 } from "@dokploy/server";
-import { publicIpv4, publicIpv6 } from "public-ip";
 import { Client, type ConnectConfig } from "ssh2";
 import { WebSocketServer } from "ws";
 import { getDockerHost } from "../utils/docker";
 import { canAccessTerminalOverWss } from "./authorize";
+import { hasPlanOverWss } from "./plan";
 import {
+	auditWssConnection,
 	parseResizeMessage,
 	parseTerminalSize,
 	setupLocalServerSSHKey,
@@ -35,7 +36,7 @@ sudo chown -R $USER:$USER /etc/dokploy/ssh
 export const getPublicIpWithFallback = async () => {
 	let ip: string | null = null;
 	try {
-		ip = await publicIpv4();
+		ip = await (await import("public-ip")).publicIpv4();
 	} catch (error) {
 		console.log(
 			"Error to obtain public IPv4 address, falling back to IPv6",
@@ -43,7 +44,7 @@ export const getPublicIpWithFallback = async () => {
 			error.message,
 		);
 		try {
-			ip = await publicIpv6();
+			ip = await (await import("public-ip")).publicIpv6();
 		} catch (error) {
 			// @ts-expect-error catch bindings are unknown; the message is read from the thrown value
 			console.error("Error to obtain public IPv6 address", error.message);
@@ -96,6 +97,11 @@ export const setupTerminalWebSocketServer = (
 			url.searchParams.get("rows"),
 		);
 		const { user, session } = await validateRequest(req);
+		auditWssConnection(ws, req, { user, session });
+		if (!(await hasPlanOverWss(user, session))) {
+			ws.close(4003, "Subscribe to a plan to use Dokploy");
+			return;
+		}
 		if (!user || !session || !serverId) {
 			ws.close();
 			return;
@@ -186,7 +192,10 @@ export const setupTerminalWebSocketServer = (
 			};
 		}
 
+		if (ws.readyState !== ws.OPEN) return;
+
 		const conn = new Client();
+		ws.once("close", () => conn.destroy());
 		let _stdout = "";
 		let _stderr = "";
 
@@ -198,12 +207,18 @@ export const setupTerminalWebSocketServer = (
 				ws.send("\x1bc");
 
 				conn.shell({ cols, rows }, (err, stream) => {
-					if (err) throw err;
+					if (err) {
+						ws.send(`SSH shell error: ${err.message}`);
+						ws.close();
+						conn.end();
+						return;
+					}
 
 					stream
 						.on("close", (code: number, _signal: string) => {
 							ws.send(`\nContainer closed with code: ${code}\n`);
 							conn.end();
+							ws.close();
 						})
 						.on("data", (data: string) => {
 							_stdout += data.toString();
@@ -235,10 +250,6 @@ export const setupTerminalWebSocketServer = (
 							const errorMessage = error?.message as unknown as string;
 							ws.send(errorMessage);
 						}
-					});
-
-					ws.on("close", () => {
-						stream.end();
 					});
 				});
 			})

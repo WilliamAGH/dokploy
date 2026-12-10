@@ -375,6 +375,10 @@ const rollbackApplication = async (
 			}
 		: await getAuthConfig(resolvedContext as ApplicationNested);
 
+	// Ensure Docker daemon is authenticated before updating the swarm service.
+	// The authconfig in CreateServiceOptions alone is not sufficient — Docker
+	// Swarm also relies on the daemon's cached credentials (~/.docker/config.json)
+	// to distribute auth to nodes.
 	if (authConfig) {
 		const loginCommand = safeDockerLoginCommand(
 			authConfig.serveraddress,
@@ -430,6 +434,7 @@ const rollbackApplication = async (
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(
 		resolvedContext as Parameters<typeof generateConfigContainer>[0],
 		resolvedContext.sourceRevision,
@@ -469,6 +474,7 @@ const rollbackApplication = async (
 					[DEPLOYMENT_ID_LABEL]: `rollback-${rollbackId}`,
 				},
 			},
+			...(LogDriver && { LogDriver }),
 			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,

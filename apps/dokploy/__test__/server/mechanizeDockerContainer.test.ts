@@ -5,11 +5,21 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 type MockSwarmServiceSettings = {
 	TaskTemplate?: {
+		LogDriver?: { Name: string; Options?: Record<string, string> };
 		ContainerSpec?: {
+			HealthCheck?: {
+				Test?: string[];
+			};
 			Image?: string;
 			Labels?: Record<string, string>;
 			StopGracePeriod?: number;
 			Ulimits?: Array<{ Name: string; Soft: number; Hard: number }>;
+			Mounts?: Array<{
+				Target: string;
+				Source?: string;
+				Type: string;
+				TmpfsOptions?: { SizeBytes: number; Mode: number };
+			}>;
 		};
 	};
 	[key: string]: unknown;
@@ -34,7 +44,12 @@ const { updateSwarmServiceMock } = vi.hoisted(() => ({
 			docker: unknown,
 			serviceName: string,
 			settings: MockSwarmServiceSettings,
-		) => Promise<void>
+			options?: {
+				withServiceMutation?: (
+					mutate: () => Promise<true>,
+				) => Promise<true | undefined>;
+			},
+		) => Promise<false | undefined>
 	>(async () => undefined),
 }));
 
@@ -43,10 +58,7 @@ vi.mock("@dokploy/server/utils/docker/swarm-update", () => ({
 	updateSwarmService: updateSwarmServiceMock,
 }));
 
-vi.mock("@dokploy/server/services/registry", async (importOriginal) => ({
-	...(await importOriginal<
-		typeof import("@dokploy/server/services/registry")
-	>()),
+vi.mock("@dokploy/server/services/registry", () => ({
 	findRegistryByIdWithCredentials: findRegistryMock,
 }));
 
@@ -60,6 +72,8 @@ const createApplication = (
 	overrides: Partial<ApplicationNested> = {},
 ): ApplicationNested =>
 	({
+		applicationId: "application-id",
+		name: "Test App",
 		appName: "test-app",
 		buildType: "dockerfile",
 		env: null,
@@ -73,13 +87,22 @@ const createApplication = (
 		sourceType: "docker",
 		dockerImage: "example:latest",
 		registry: null,
+		environmentId: "environment-id",
 		environment: {
-			project: { env: null },
+			name: "production",
+			projectId: "project-id",
+			project: {
+				organizationId: "organization-id",
+				name: "Test Project",
+				env: null,
+			},
 			env: null,
 		},
 		replicas: 1,
 		stopGracePeriodSwarm: 0,
+		shmSize: null,
 		ulimitsSwarm: null,
+		logDriverSwarm: null,
 		serverId: "server-id",
 		...overrides,
 	}) as unknown as ApplicationNested;
@@ -202,17 +225,24 @@ describe("mechanizeDockerContainer", () => {
 
 		const firstSettings = settingsAt();
 		const secondSettings = settingsAt(1);
-		expect(firstSettings.TaskTemplate?.ContainerSpec?.Labels).toEqual({
+		expect(firstSettings.TaskTemplate?.ContainerSpec?.Labels).toMatchObject({
 			"dokploy.deployment.id": "deployment-id",
+			"dokploy.organization.id": "organization-id",
+			"dokploy.application.id": "application-id",
 			"org.opencontainers.image.revision": firstRevision,
 			"test.partial": `prefix-${sourceRevisionLabelPlaceholder}`,
 			"test.static": "unchanged",
 		});
-		expect(secondSettings.TaskTemplate?.ContainerSpec?.Labels).toEqual({
+		expect(secondSettings.TaskTemplate?.ContainerSpec?.Labels).toMatchObject({
+			"dokploy.organization.id": "organization-id",
+			"dokploy.application.id": "application-id",
 			"org.opencontainers.image.revision": secondRevision,
 			"test.partial": `prefix-${sourceRevisionLabelPlaceholder}`,
 			"test.static": "unchanged",
 		});
+		expect(
+			secondSettings.TaskTemplate?.ContainerSpec?.Labels,
+		).not.toHaveProperty("dokploy.deployment.id");
 		expect(labelsSwarm).toEqual({
 			"org.opencontainers.image.revision": sourceRevisionLabelPlaceholder,
 			"test.partial": `prefix-${sourceRevisionLabelPlaceholder}`,
@@ -234,5 +264,137 @@ describe("mechanizeDockerContainer", () => {
 			mechanizeDockerContainer(application, "not-a-source-revision"),
 		).rejects.toThrow("Source revision must be a lowercase 40-hex SHA");
 		expect(updateSwarmServiceMock).not.toHaveBeenCalled();
+	});
+
+	it("passes LogDriver to TaskTemplate when logDriverSwarm is defined", async () => {
+		const logDriver = {
+			Name: "json-file",
+			Options: { "max-size": "10m", "max-file": "3" },
+		};
+		const application = createApplication({ logDriverSwarm: logDriver });
+
+		await mechanizeDockerContainer(application);
+
+		const settings = settingsAt();
+		expect(settings.TaskTemplate?.LogDriver).toEqual(logDriver);
+	});
+
+	it("omits LogDriver when logDriverSwarm has no driver name", async () => {
+		const application = createApplication({
+			logDriverSwarm: { Options: { "max-size": "10m" } },
+		});
+
+		await mechanizeDockerContainer(application);
+
+		const settings = settingsAt();
+		expect(settings.TaskTemplate).not.toHaveProperty("LogDriver");
+	});
+
+	it("normalizes pasted health check JSON before creating a service", async () => {
+		const application = createApplication({
+			healthCheckSwarm: {
+				Test: ['["CMD","wget","-q","http://localhost/"]'],
+			},
+		});
+
+		await mechanizeDockerContainer(application);
+
+		const settings = settingsAt();
+		expect(settings.TaskTemplate?.ContainerSpec?.HealthCheck?.Test).toEqual([
+			"CMD",
+			"wget",
+			"-q",
+			"http://localhost/",
+		]);
+	});
+
+	it("adds a tmpfs mount at /dev/shm when shmSize is set", async () => {
+		const application = createApplication({ shmSize: "6442450944" });
+
+		await mechanizeDockerContainer(application);
+
+		const settings = settingsAt();
+		const shmMount = settings.TaskTemplate?.ContainerSpec?.Mounts?.find(
+			(m) => m.Target === "/dev/shm",
+		);
+		expect(shmMount).toBeDefined();
+		expect(shmMount?.Type).toBe("tmpfs");
+		expect(shmMount?.TmpfsOptions?.SizeBytes).toBe(6442450944);
+		expect(shmMount?.TmpfsOptions?.Mode).toBe(0o1777);
+	});
+
+	it("does not add a /dev/shm mount when shmSize is null", async () => {
+		const application = createApplication({ shmSize: null });
+
+		await mechanizeDockerContainer(application);
+
+		const settings = settingsAt();
+		const shmMount = settings.TaskTemplate?.ContainerSpec?.Mounts?.find(
+			(m) => m.Target === "/dev/shm",
+		);
+		expect(shmMount).toBeUndefined();
+	});
+
+	it("keeps a user-configured /dev/shm mount instead of adding a duplicate", async () => {
+		const application = createApplication({
+			shmSize: "6442450944",
+			mounts: [
+				{
+					mountId: "mount-id",
+					type: "volume",
+					hostPath: null,
+					volumeName: "shared-memory",
+					filePath: null,
+					content: null,
+					mountPath: "/dev/shm",
+					serviceType: "application",
+					applicationId: "application-id",
+					composeId: null,
+					libsqlId: null,
+					mariadbId: null,
+					mongoId: null,
+					mysqlId: null,
+					postgresId: null,
+					redisId: null,
+				},
+			],
+		});
+
+		await mechanizeDockerContainer(application);
+
+		const settings = settingsAt();
+		const shmMounts = settings.TaskTemplate?.ContainerSpec?.Mounts?.filter(
+			(m) => m.Target === "/dev/shm",
+		);
+		expect(shmMounts).toHaveLength(1);
+		expect(shmMounts?.[0]).toMatchObject({
+			Type: "volume",
+			Source: "shared-memory",
+		});
+	});
+
+	it.each(["invalid", "0", "-1", "1.5", "12bytes"])(
+		"rejects invalid shmSize %s before calling Docker",
+		async (shmSize) => {
+			await expect(
+				mechanizeDockerContainer(createApplication({ shmSize })),
+			).rejects.toThrow("SHM size must be a positive safe integer in bytes");
+			expect(updateSwarmServiceMock).not.toHaveBeenCalled();
+		},
+	);
+
+	it("forwards a service mutation guard and returns false when the guard skips mutation", async () => {
+		const guard = vi.fn(async () => undefined);
+		updateSwarmServiceMock.mockResolvedValueOnce(false);
+
+		const result = await mechanizeDockerContainer(createApplication(), guard);
+
+		expect(result).toBe(false);
+		expect(updateSwarmServiceMock).toHaveBeenCalledWith(
+			expect.anything(),
+			"test-app",
+			expect.anything(),
+			{ withServiceMutation: guard },
+		);
 	});
 });

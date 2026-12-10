@@ -1,8 +1,13 @@
+import {
+	BUILD_TOKEN_REGEX,
+	isSafeBuildPath,
+} from "@dokploy/server/db/schema/utils";
 import { resolveServiceNetworks } from "@dokploy/server/services/network";
 import { findRegistryByIdWithCredentials } from "@dokploy/server/services/registry";
 import type { InferResultType } from "@dokploy/server/types/with";
 import type { CreateServiceOptions } from "dockerode";
 import { getRegistryTag, uploadImageRemoteCommand } from "../cluster/upload";
+import { buildDokployLabels } from "../docker/dokploy-labels";
 import {
 	DEPLOYMENT_ID_LABEL,
 	updateSwarmService,
@@ -12,12 +17,16 @@ import {
 	generateBindMounts,
 	generateConfigContainer,
 	generateFileMounts,
+	generateShmMount,
 	generateVolumeMounts,
 	prepareEnvironmentVariables,
 } from "../docker/utils";
 import { getRemoteDocker } from "../servers/remote-docker";
 import { withResolvedVaultRefs } from "../vault";
 import { getAuthConfig } from "./auth";
+
+export { getAuthConfig };
+
 import { getDockerCommand } from "./docker-file";
 import { getHerokuCommand } from "./heroku";
 import { getNixpacksCommand } from "./nixpacks";
@@ -44,6 +53,36 @@ export type ApplicationNested = InferResultType<
 	}
 >;
 
+const assertSafeBuildFields = (application: ApplicationNested) => {
+	const paths = {
+		buildPath: application.buildPath,
+		gitlabBuildPath: application.gitlabBuildPath,
+		giteaBuildPath: application.giteaBuildPath,
+		bitbucketBuildPath: application.bitbucketBuildPath,
+		customGitBuildPath: application.customGitBuildPath,
+		dropBuildPath: application.dropBuildPath,
+		dockerfile: application.dockerfile,
+		dockerContextPath: application.dockerContextPath,
+		publishDirectory: application.publishDirectory,
+	};
+	const tokens = {
+		dockerBuildStage: application.dockerBuildStage,
+		railpackVersion: application.railpackVersion,
+		herokuVersion: application.herokuVersion,
+	};
+	const invalid = [
+		...Object.entries(paths).filter(([, v]) => v && !isSafeBuildPath(v)),
+		...Object.entries(tokens).filter(
+			([, v]) => v && !BUILD_TOKEN_REGEX.test(v),
+		),
+	].map(([field]) => field);
+	if (invalid.length > 0) {
+		throw new Error(
+			`Invalid build settings (${invalid.join(", ")}). Update them and deploy again.`,
+		);
+	}
+};
+
 export const getBuildCommand = async (
 	rawApplication: ApplicationNested,
 	sourceRevision?: string,
@@ -53,6 +92,7 @@ export const getBuildCommand = async (
 	let command = "";
 
 	if (application.sourceType !== "docker") {
+		assertSafeBuildFields(application);
 		const { buildType } = application;
 		switch (buildType) {
 			case "nixpacks":
@@ -91,11 +131,24 @@ export const getBuildCommand = async (
 	return command;
 };
 
+export type ServiceMutationGuard = (
+	mutate: () => Promise<true>,
+) => Promise<true | undefined>;
+
 export const mechanizeDockerContainer = async (
 	rawApplication: ApplicationNested,
-	sourceRevision?: string,
+	sourceRevisionOrGuard?: string | ServiceMutationGuard,
 	deploymentId?: string,
+	withServiceMutation?: ServiceMutationGuard,
 ) => {
+	const sourceRevision =
+		typeof sourceRevisionOrGuard === "function"
+			? undefined
+			: sourceRevisionOrGuard;
+	const serviceMutationGuard =
+		typeof sourceRevisionOrGuard === "function"
+			? sourceRevisionOrGuard
+			: withServiceMutation;
 	const application = await withResolvedVaultRefs(rawApplication);
 	const {
 		appName,
@@ -105,6 +158,7 @@ export const mechanizeDockerContainer = async (
 		memoryLimit,
 		memoryReservation,
 		cpuReservation,
+		shmSize,
 		command,
 		args,
 		ports,
@@ -132,6 +186,7 @@ export const mechanizeDockerContainer = async (
 		StopGracePeriod,
 		EndpointSpec,
 		Ulimits,
+		LogDriver,
 	} = generateConfigContainer(application, sourceRevision);
 
 	const bindsMount = generateBindMounts(mounts);
@@ -154,7 +209,16 @@ export const mechanizeDockerContainer = async (
 				HealthCheck,
 				Image: image,
 				Env: envVariables,
-				Mounts: [...volumesMount, ...bindsMount, ...filesMount],
+				Mounts: [
+					...volumesMount,
+					...bindsMount,
+					...filesMount,
+					...generateShmMount(shmSize, [
+						...volumesMount,
+						...bindsMount,
+						...filesMount,
+					]),
+				],
 				...(StopGracePeriod !== null &&
 					StopGracePeriod !== undefined && { StopGracePeriod }),
 				...(command && {
@@ -165,10 +229,21 @@ export const mechanizeDockerContainer = async (
 						Args: args,
 					}),
 				...(Ulimits && { Ulimits }),
-				Labels: deploymentId
-					? { ...Labels, [DEPLOYMENT_ID_LABEL]: deploymentId }
-					: Labels,
+				Labels: {
+					...Labels,
+					...buildDokployLabels({
+						organizationId: application.environment.project.organizationId,
+						projectId: application.environment.projectId,
+						projectName: application.environment.project.name,
+						environmentId: application.environmentId,
+						environmentName: application.environment.name,
+						applicationId: application.applicationId,
+						applicationName: application.name,
+					}),
+					...(deploymentId && { [DEPLOYMENT_ID_LABEL]: deploymentId }),
+				},
 			},
+			...(LogDriver && { LogDriver }),
 			Networks: resolvedNetworks,
 			RestartPolicy,
 			Placement,
@@ -191,7 +266,12 @@ export const mechanizeDockerContainer = async (
 		UpdateConfig,
 	};
 
-	await updateSwarmService(docker, appName, settings);
+	const applied = serviceMutationGuard
+		? await updateSwarmService(docker, appName, settings, {
+				withServiceMutation: serviceMutationGuard,
+			})
+		: await updateSwarmService(docker, appName, settings);
+	if (applied === false) return false as const;
 };
 
 const getImageName = async (application: ApplicationNested) => {

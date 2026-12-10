@@ -60,7 +60,7 @@ jobs:
         run: pnpm typecheck
 
       - name: Run unit tests
-        run: pnpm --filter=./apps/dokploy exec vitest run --config __test__/vitest.config.ts --exclude __test__/deploy/application.real.test.ts --exclude __test__/setup/monitoring-setup.real.test.ts
+        run: pnpm --filter=./apps/dokploy exec vitest run --config __test__/vitest.config.ts
 
       - name: Verify generated OpenAPI
         run: |
@@ -125,6 +125,8 @@ jobs:
           docker network inspect dokploy-network >/dev/null
 
       - name: Run the real-execution suites
+        env:
+          VITEST_REAL: "true"
         run: |
           pnpm --filter=./apps/dokploy exec vitest run --config __test__/vitest.config.ts \
             __test__/deploy/application.real.test.ts \

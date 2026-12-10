@@ -32,24 +32,42 @@ vi.mock("@dokploy/server/utils/traefik/acme", async (importOriginal) => ({
 	>()),
 	pruneTraefikAcme: mocks.pruneTraefikAcme,
 }));
-vi.mock("@dokploy/server/db", () => ({
-	db: {
-		query: {
-			member: {
-				findFirst: vi.fn(async () => ({ role: "owner", user: { id: "u" } })),
-			},
-			backups: { findMany: vi.fn(async () => []) },
-			previewDeployments: {
-				findFirst: vi.fn(async () => ({
-					previewDeploymentId: "preview-1",
-					applicationId: "app-1",
-					appName: "preview-app",
-					application: { applicationId: "app-1", serverId: null },
-				})),
-			},
-		},
+vi.mock("@dokploy/server/db", () => {
+	const tx = {
+		select: () => ({
+			from: () => ({
+				where: () => ({
+					for: async () => [{ id: "preview-1" }],
+				}),
+			}),
+		}),
 		delete: () => ({ where: () => ({ returning: async () => [] }) }),
-	},
+	};
+	return {
+		db: {
+			transaction: vi.fn(async (cb: (txArg: typeof tx) => unknown) => cb(tx)),
+			query: {
+				member: {
+					findFirst: vi.fn(async () => ({ role: "owner", user: { id: "u" } })),
+				},
+				backups: { findMany: vi.fn(async () => []) },
+				previewDeployments: {
+					findFirst: vi.fn(async () => ({
+						previewDeploymentId: "preview-1",
+						applicationId: "app-1",
+						appName: "preview-app",
+						application: { applicationId: "app-1", serverId: null },
+					})),
+				},
+			},
+			delete: () => ({ where: () => ({ returning: async () => [] }) }),
+		},
+	};
+});
+vi.mock("@dokploy/server/utils/servers/remote-docker", () => ({
+	getRemoteDocker: vi.fn(async () => ({
+		getService: () => ({ remove: vi.fn(async () => undefined) }),
+	})),
 }));
 vi.mock("@dokploy/server/services/application", () => ({
 	findApplicationById: vi.fn(async () => ({ appName: "app", serverId: null })),

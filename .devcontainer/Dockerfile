@@ -1,5 +1,5 @@
 # Dockerfile for DevContainer
-FROM node:24.18.0-bullseye-slim
+FROM node:24.22.1-bookworm-slim
 
 # Install essential packages
 RUN apt-get update && apt-get install -y \
@@ -11,8 +11,8 @@ RUN apt-get update && apt-get install -y \
 
 # Set up PNPM
 ENV PNPM_HOME="/pnpm"
-ENV PATH="$PNPM_HOME:$PATH"
-RUN corepack enable && corepack prepare pnpm@12.3.4 --activate
+ENV PATH="$PNPM_HOME/bin:$PATH"
+RUN corepack enable && corepack prepare pnpm@12.3.4 --activate && pnpm --version
 
 # Create workspace directory
 WORKDIR /workspaces/dokploy

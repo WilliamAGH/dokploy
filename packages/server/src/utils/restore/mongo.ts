@@ -4,9 +4,13 @@ import type { Mongo } from "@dokploy/server/services/mongo";
 import { quote } from "shell-quote";
 import type { z } from "zod";
 import { toBackupExecutionError } from "../backups/failure";
-import { getS3Flags } from "../backups/utils";
+import {
+	getDownloadRemote,
+	getRcloneFlags,
+	withS3Credentials,
+} from "../backups/utils";
 import { execAsync, execAsyncRemote } from "../process/execAsync";
-import { getRestoreCommand, toRestoreScript } from "./utils";
+import { getRestoreCommand } from "./utils";
 
 export const restoreMongoBackup = async (
 	mongo: Mongo,
@@ -17,9 +21,8 @@ export const restoreMongoBackup = async (
 	try {
 		const { appName, databasePassword, databaseUser, serverId } = mongo;
 
-		const rcloneFlags = getS3Flags(destination);
-		const bucketPath = `:s3:${destination.bucket}`;
-		const backupPath = `${bucketPath}/${backupInput.backupFile}`;
+		const backupPath = getDownloadRemote(destination, backupInput.backupFile);
+		const rcloneFlags = getRcloneFlags(destination, backupPath);
 		const rcloneCommand = `rclone copy ${rcloneFlags.join(" ")} ${quote([backupPath])}`;
 
 		const command = getRestoreCommand({
@@ -32,7 +35,7 @@ export const restoreMongoBackup = async (
 			},
 			restoreType: "database",
 			rcloneCommand,
-			backupFile: backupInput.backupFile,
+			backupFile: backupInput.backupFile.replace(/\.bin$/, ""),
 		});
 
 		emit("Starting restore...");
@@ -40,10 +43,15 @@ export const restoreMongoBackup = async (
 			`Restoring database: ${backupInput.databaseName} from ${backupInput.backupFile}`,
 		);
 
+		const restoreScript = withS3Credentials(
+			destination,
+			`set -o pipefail;\n${command}`,
+			backupPath,
+		);
 		if (serverId) {
-			await execAsyncRemote(serverId, toRestoreScript(destination, command));
+			await execAsyncRemote(serverId, restoreScript);
 		} else {
-			await execAsync(toRestoreScript(destination, command), {
+			await execAsync(restoreScript, {
 				shell: "/bin/bash",
 			});
 		}

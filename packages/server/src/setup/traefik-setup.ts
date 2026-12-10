@@ -2,14 +2,21 @@ import {
 	chmodSync,
 	existsSync,
 	mkdirSync,
+	readFileSync,
 	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
 import path from "node:path";
-import type { ContainerCreateOptions, CreateServiceOptions } from "dockerode";
-import { stringify } from "yaml";
+import { isDeepStrictEqual } from "node:util";
+import type {
+	Container,
+	ContainerCreateOptions,
+	CreateServiceOptions,
+} from "dockerode";
+import { parse, stringify } from "yaml";
 import { paths } from "../constants";
+import { sleep } from "../utils/process/execAsync";
 import { getRemoteDocker } from "../utils/servers/remote-docker";
 import type { FileConfig } from "../utils/traefik/file-types";
 import {
@@ -26,7 +33,7 @@ export const TRAEFIK_PORT =
 	Number.parseInt(process.env.TRAEFIK_PORT!, 10) || 80;
 export const TRAEFIK_HTTP3_PORT =
 	Number.parseInt(process.env.TRAEFIK_HTTP3_PORT!, 10) || 443;
-export const TRAEFIK_VERSION = process.env.TRAEFIK_VERSION || "3.6.25";
+export const TRAEFIK_VERSION = process.env.TRAEFIK_VERSION || "3.8.1";
 
 type AccessLogOutput = Pick<
 	NonNullable<MainTraefikConfig["accessLog"]>,
@@ -56,11 +63,33 @@ export interface TraefikOptions {
 	}[];
 }
 
-export const initializeStandaloneTraefik = async ({
+// Overlapping recreates and restores of one server would remove each other's containers.
+const recreateQueue = new Map<string, Promise<void>>();
+
+export const initializeStandaloneTraefik = (options: TraefikOptions = {}) =>
+	runQueued(options.serverId, () => recreateStandaloneTraefik(options));
+
+const runQueued = (serverId: string | undefined, task: () => Promise<void>) => {
+	const key = serverId ?? "local";
+	const run = (recreateQueue.get(key) ?? Promise.resolve()).then(task);
+	// So a hung Docker call can't block later recreates.
+	const settled = Promise.race([run.catch(() => {}), sleep(5 * 60_000)]).then(
+		() => {},
+	);
+	recreateQueue.set(key, settled);
+	void settled.then(() => {
+		if (recreateQueue.get(key) === settled) {
+			recreateQueue.delete(key);
+		}
+	});
+	return run;
+};
+
+const recreateStandaloneTraefik = async ({
 	env,
 	serverId,
 	additionalPorts = [],
-}: TraefikOptions = {}) => {
+}: TraefikOptions) => {
 	const { MAIN_TRAEFIK_PATH, DYNAMIC_TRAEFIK_PATH } = paths(!!serverId);
 	const imageName = `traefik:v${TRAEFIK_VERSION}`;
 	const containerName = "dokploy-traefik";
@@ -95,7 +124,7 @@ export const initializeStandaloneTraefik = async ({
 	}
 
 	const settings: ContainerCreateOptions = {
-		name: containerName,
+		name: NEXT_TRAEFIK_CONTAINER,
 		Image: imageName,
 		ExposedPorts: exposedPorts,
 		HostConfig: {
@@ -113,45 +142,215 @@ export const initializeStandaloneTraefik = async ({
 	};
 
 	const docker = await getRemoteDocker(serverId);
-	try {
-		await docker.pull(imageName);
-		await new Promise((resolve) => setTimeout(resolve, 3000));
-		console.log("Traefik Image Pulled ✅");
-	} catch (error) {
-		console.log("Traefik Image Not Found: Pulling ", error);
-	}
-	const reserved = await readTraefikAddressCandidates(docker, containerName);
-	try {
-		const container = docker.getContainer(containerName);
-		await container.remove({ force: true });
-		await new Promise((resolve) => setTimeout(resolve, 5000));
-	} catch {}
+	await restoreBackupTraefik(serverId);
+	await ensureTraefikImage(serverId);
 
-	const deadline = Date.now() + RESERVED_ATTACH_BUDGET_MS;
-	for (const address of reserved) {
-		if (Date.now() > deadline) break;
-		try {
-			await docker.createContainer(withTraefikNetwork(settings, address));
-			await docker.getContainer(containerName).start();
+	// Kept until the new container stays up, so it can be restored on failure.
+	const currentInfo = await docker
+		.getContainer(containerName)
+		.inspect()
+		.catch(() => null);
+	const current = currentInfo ? docker.getContainer(currentInfo.Id) : null;
+	const otherNetworks = Object.entries(
+		currentInfo?.NetworkSettings?.Networks ?? {},
+	).filter(([name]) => name !== TRAEFIK_NETWORK);
+	const reserved = await readTraefikAddressCandidates(docker, containerName);
+
+	let created: Container | undefined;
+	let movedAside = false;
+
+	const moveCurrentAside = async () => {
+		if (!current || movedAside) return;
+		await docker
+			.getContainer(PREVIOUS_TRAEFIK_CONTAINER)
+			.remove({ force: true })
+			.catch(() => {});
+		await current.stop().catch(() => {});
+		await current.rename({ name: PREVIOUS_TRAEFIK_CONTAINER });
+		movedAside = true;
+		await sleep(5000);
+	};
+
+	const prepareContainer = async (address?: string) => {
+		// Created first so an interrupted update can be detected.
+		const container = await docker.createContainer(
+			withTraefikNetwork(settings, address),
+		);
+		created = container;
+		for (const [, endpoint] of otherNetworks) {
+			await docker.getNetwork(endpoint.NetworkID).connect({
+				Container: container.id,
+				EndpointConfig: { Aliases: endpoint.Aliases },
+			});
+		}
+		return container;
+	};
+
+	try {
+		const deadline = Date.now() + RESERVED_ATTACH_BUDGET_MS;
+		for (const address of reserved) {
+			if (Date.now() > deadline) break;
+			const candidate = await prepareContainer(address);
+			await moveCurrentAside();
+			await candidate.rename({ name: containerName });
+			try {
+				await candidate.start();
+			} catch (error) {
+				console.log(`Traefik could not attach at ${address}: `, error);
+				await candidate.remove({ force: true }).catch(() => {});
+				created = undefined;
+				if (isHostStartFailure(error)) break;
+				continue;
+			}
+			await waitUntilStable(candidate);
+			await current?.remove({ force: true }).catch(() => {});
 			console.log(`Traefik Started at reserved address ${address} ✅`);
 			return;
-		} catch (error) {
-			console.log(`Traefik could not attach at ${address}: `, error);
-			try {
-				await docker.getContainer(containerName).remove({ force: true });
-			} catch {}
-			if (isHostStartFailure(error)) break;
 		}
+
+		const fallback = await prepareContainer();
+		await moveCurrentAside();
+		await fallback.rename({ name: containerName });
+		await fallback.start();
+		await waitUntilStable(fallback);
+	} catch (error) {
+		if (!current) {
+			await created?.remove({ force: true }).catch(() => {});
+			console.log("Traefik Not Found: Starting ", error);
+			return;
+		}
+		if (!movedAside) {
+			const now = await current.inspect().catch(() => null);
+			if (currentInfo?.State.Running && !now?.State.Running) {
+				await current.start();
+			}
+			await created?.remove({ force: true }).catch(() => {});
+			throw error;
+		}
+		await created?.remove({ force: true }).catch(() => {});
+		const reason = error instanceof Error ? error.message : String(error);
+		try {
+			await current.rename({ name: containerName });
+			if (currentInfo?.State.Running) {
+				await current.start();
+			}
+		} catch (restoreError) {
+			throw new Error(
+				`${reason}. Restoring the previous Traefik also failed: ${restoreError instanceof Error ? restoreError.message : restoreError}`,
+			);
+		}
+		throw new Error(`${reason}. The previous Traefik was restored.`);
 	}
 
-	try {
-		await docker.createContainer(withTraefikNetwork(settings));
-		const newContainer = docker.getContainer(containerName);
-		await newContainer.start();
-		console.log("Traefik Started ✅");
-	} catch (error) {
-		console.log("Traefik Not Found: Starting ", error);
+	await current?.remove({ force: true }).catch(() => {});
+	console.log("Traefik Started ✅");
+};
+
+const NEXT_TRAEFIK_CONTAINER = "dokploy-traefik-next";
+const PREVIOUS_TRAEFIK_CONTAINER = "dokploy-traefik-previous";
+
+// Undoes an update interrupted by a Dokploy restart.
+const restoreBackupTraefik = async (serverId?: string) => {
+	const docker = await getRemoteDocker(serverId);
+	const inspect = (name: string) =>
+		docker
+			.getContainer(name)
+			.inspect()
+			.catch(() => null);
+	const nextInfo = await inspect(NEXT_TRAEFIK_CONTAINER);
+	const backupInfo = await inspect(PREVIOUS_TRAEFIK_CONTAINER);
+	if (!nextInfo && !backupInfo) {
+		return;
 	}
+	let currentInfo = await inspect("dokploy-traefik");
+	if (currentInfo?.State.Status === "created" && backupInfo) {
+		await docker.getContainer(currentInfo.Id).remove({ force: true });
+		currentInfo = null;
+	}
+	if (currentInfo) {
+		if (nextInfo && !currentInfo.State.Running) {
+			await docker.getContainer(currentInfo.Id).start();
+		}
+	} else if (backupInfo) {
+		const backup = docker.getContainer(backupInfo.Id);
+		if (backupInfo.State.Running) {
+			await backup.stop().catch(() => {});
+		}
+		try {
+			await backup.rename({ name: "dokploy-traefik" });
+		} finally {
+			await backup.start();
+		}
+		console.log("Restored Traefik left behind by an interrupted recreate");
+	}
+	if (nextInfo) {
+		await docker.getContainer(nextInfo.Id).remove({ force: true });
+	}
+};
+
+// docker.pull resolves before the download ends and reports errors in the stream.
+export const ensureTraefikImage = async (serverId?: string) => {
+	const imageName = `traefik:v${TRAEFIK_VERSION}`;
+	const docker = await getRemoteDocker(serverId);
+	const image = docker.getImage(imageName);
+	if (
+		await image.inspect().then(
+			() => true,
+			() => false,
+		)
+	) {
+		return;
+	}
+	const stream = await docker.pull(imageName);
+	await new Promise<void>((resolve, reject) => {
+		docker.modem.followProgress(
+			stream,
+			(error: Error | null, events: { error?: string }[] = []) => {
+				const failed = events.find((event) => event.error);
+				if (error || failed) {
+					reject(error ?? new Error(failed?.error));
+				} else {
+					resolve();
+				}
+			},
+		);
+	});
+	await image.inspect();
+};
+
+// restart: always hides a container that exits on start.
+const waitUntilStable = async (container: Container) => {
+	await sleep(3000);
+	const first = await container.inspect();
+	await sleep(2000);
+	const second = await container.inspect();
+	if (
+		second.State.Running &&
+		second.State.StartedAt === first.State.StartedAt
+	) {
+		return;
+	}
+	const logs = await container
+		.logs({ stdout: true, stderr: true, tail: 5 })
+		.catch(() => null);
+	const lastLine = logs ? lastLogLine(logs) : "";
+	throw new Error(
+		`The new Traefik container stopped right after starting${lastLine ? `: ${lastLine}` : ""}`,
+	);
+};
+
+const ANSI_COLOR = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+
+// Non-TTY container logs come in frames with an 8-byte header.
+export const lastLogLine = (logs: Buffer) => {
+	let text = "";
+	for (let offset = 0; offset + 8 <= logs.length; ) {
+		const size = logs.readUInt32BE(offset + 4);
+		text += logs.subarray(offset + 8, offset + 8 + size).toString();
+		offset += 8 + size;
+	}
+	const lines = text.replace(ANSI_COLOR, "").trim().split("\n");
+	return (lines.at(-1) ?? "").trim().slice(0, 300);
 };
 
 const withTraefikNetwork = (
@@ -261,11 +460,53 @@ export const initializeTraefikService = async ({
 	}
 };
 
+const LOCALHOST_ROUTER_NAME = "dokploy-router-app";
+const LOCALHOST_ROUTER = {
+	rule: "Host(`dokploy.docker.localhost`) && PathPrefix(`/`)",
+	service: "dokploy-service-app",
+	entryPoints: ["web"],
+};
+
+// Exposed the panel on port 80 via a spoofed Host header (#5036).
+const removeLocalhostRouter = (configFilePath: string) => {
+	try {
+		const config = parse(readFileSync(configFilePath, "utf8")) as FileConfig;
+		const routers = config?.http?.routers;
+		const hasDefault = isDeepStrictEqual(
+			routers?.[LOCALHOST_ROUTER_NAME],
+			LOCALHOST_ROUTER,
+		);
+		if (hasDefault) delete routers?.[LOCALHOST_ROUTER_NAME];
+		// Traefik rejects an empty `routers: {}` or `http: {}` and stops loading every file.
+		// Also repairs installs where a previous release already wrote it.
+		const isEmpty = !!routers && Object.keys(routers).length === 0;
+		if (!hasDefault && !isEmpty) return;
+		if (isEmpty) delete config.http?.routers;
+		if (config.http && Object.keys(config.http).length === 0)
+			delete config.http;
+		writeFileSync(configFilePath, stringify(config), "utf8");
+		console.log(
+			hasDefault
+				? "Removed the default dokploy.docker.localhost router"
+				: "Removed an empty routers map from dokploy.yml",
+		);
+	} catch (error) {
+		console.error(
+			`Could not check ${configFilePath} for the default router`,
+			error,
+		);
+	}
+};
+
 export const createDefaultServerTraefikConfig = () => {
 	const { DYNAMIC_TRAEFIK_PATH } = paths();
 	const configFilePath = path.join(DYNAMIC_TRAEFIK_PATH, "dokploy.yml");
+	const isProduction = process.env.NODE_ENV === "production";
 
 	if (existsSync(configFilePath)) {
+		if (isProduction) {
+			removeLocalhostRouter(configFilePath);
+		}
 		console.log("Default traefik config already exists");
 		return;
 	}
@@ -274,13 +515,9 @@ export const createDefaultServerTraefikConfig = () => {
 	const serviceURLDefault = `http://${appName}:${process.env.PORT || 3000}`;
 	const config: FileConfig = {
 		http: {
-			routers: {
-				[`${appName}-router-app`]: {
-					rule: `Host(\`${appName}.docker.localhost\`) && PathPrefix(\`/\`)`,
-					service: `${appName}-service-app`,
-					entryPoints: ["web"],
-				},
-			},
+			...(isProduction
+				? {}
+				: { routers: { [LOCALHOST_ROUTER_NAME]: { ...LOCALHOST_ROUTER } } }),
 			services: {
 				[`${appName}-service-app`]: {
 					loadBalancer: {
@@ -372,14 +609,16 @@ export const getDefaultTraefikConfig = () => {
 	return yamlStr;
 };
 
-export const getDefaultServerTraefikConfig = () => {
+export const getDefaultServerTraefikConfig = (withSwarmProvider = true) => {
 	const configObject: MainTraefikConfig = {
 		accessLog: getDefaultAccessLogConfig(),
 		providers: {
-			swarm: {
-				exposedByDefault: false,
-				watch: true,
-			},
+			...(withSwarmProvider && {
+				swarm: {
+					exposedByDefault: false,
+					watch: true,
+				},
+			}),
 			docker: {
 				exposedByDefault: false,
 				watch: true,

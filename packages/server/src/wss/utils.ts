@@ -1,7 +1,6 @@
 import os from "node:os";
 import path from "node:path";
 import { paths } from "@dokploy/server/constants";
-import { publicIpv4, publicIpv6 } from "public-ip";
 
 export const getShell = () => {
 	switch (os.platform()) {
@@ -17,7 +16,7 @@ export const getShell = () => {
 export const getPublicIpWithFallback = async () => {
 	let ip: string | null = null;
 	try {
-		ip = await publicIpv4();
+		ip = await (await import("public-ip")).publicIpv4();
 	} catch (error) {
 		console.log(
 			"Error obtaining public IPv4 address, falling back to IPv6",
@@ -25,7 +24,7 @@ export const getPublicIpWithFallback = async () => {
 			error.message,
 		);
 		try {
-			ip = await publicIpv6();
+			ip = await (await import("public-ip")).publicIpv6();
 		} catch (error) {
 			// @ts-expect-error - catch binding is unknown; message is read from the thrown value
 			console.error("Error obtaining public IPv6 address", error.message);

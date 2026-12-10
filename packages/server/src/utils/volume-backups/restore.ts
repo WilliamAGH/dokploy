@@ -4,9 +4,10 @@ import {
 	findApplicationById,
 	findComposeById,
 	findDestinationById,
-	getS3Flags,
-	withS3Credentials,
+	getDownloadRemote,
+	getRcloneFlags,
 	paths,
+	withS3Credentials,
 } from "../..";
 
 export const restoreVolume = async (
@@ -20,9 +21,8 @@ export const restoreVolume = async (
 	const destination = await findDestinationById(destinationId);
 	const { VOLUME_BACKUPS_PATH } = paths(!!serverId);
 	const volumeBackupPath = path.join(VOLUME_BACKUPS_PATH, volumeName);
-	const rcloneFlags = getS3Flags(destination);
-	const bucketPath = `:s3:${destination.bucket}`;
-	const backupPath = `${bucketPath}/${backupFileName}`;
+	const backupPath = getDownloadRemote(destination, backupFileName);
+	const rcloneFlags = getRcloneFlags(destination, backupPath);
 
 	// Command to download backup file from S3
 	const downloadCommand = `rclone copyto ${rcloneFlags.join(" ")} ${quote([backupPath])} ${quote([`${volumeBackupPath}/${backupFileName}`])} >/dev/null 2>&1 || { echo "❌ Download from S3 failed (exit code $?)"; exit 1; }`;
@@ -31,7 +31,7 @@ export const restoreVolume = async (
 	const baseRestoreCommand = `
 	set -e
 	echo "Volume name: ${volumeName}"
-	echo "Backup file name: ${backupFileName}"
+	echo ${quote([`Backup file name: ${backupFileName}`])}
 	echo "Volume backup path: ${volumeBackupPath}"
 	echo "Downloading backup from S3..."
 	mkdir -p ${volumeBackupPath}
@@ -42,7 +42,7 @@ export const restoreVolume = async (
 		-v ${volumeName}:/volume_data \
 		-v ${volumeBackupPath}:/backup \
 		ubuntu \
-		bash -c "cd /volume_data && tar xvf /backup/${quote([backupFileName])} ."
+		tar -C /volume_data -xvf ${quote([`/backup/${backupFileName}`])}
 	echo "Volume restore completed ✅"
 	`;
 
@@ -112,6 +112,7 @@ export const restoreVolume = async (
 		echo "Application: ${application.appName}"
 		${checkVolumeCommand}
 		`,
+			backupPath,
 		);
 	}
 
@@ -126,9 +127,10 @@ export const restoreVolume = async (
 		echo "Compose Type: ${compose.composeType}"
 		${checkVolumeCommand}
 		`,
+			backupPath,
 		);
 	}
 
 	// Fallback for unknown service types
-	return withS3Credentials(destination, checkVolumeCommand);
+	return withS3Credentials(destination, checkVolumeCommand, backupPath);
 };

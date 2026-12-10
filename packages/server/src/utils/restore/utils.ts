@@ -92,7 +92,7 @@ const getMongoSpecificCommand = (
 ): string => {
 	const tempDir = "/tmp/dokploy-restore";
 	const fileName = backupFile.split("/").pop() || "backup.sql.gz";
-	const decompressedName = fileName.replace(".gz", "");
+	const decompressedName = fileName.replace(/\.gz$/, "");
 	return `
 rm -rf ${tempDir} && \
 mkdir -p ${tempDir} && \
@@ -146,6 +146,10 @@ export const getRestoreCommand = ({
 // failed download followed by a succeeding client reports a successful restore.
 // Callers run the script under bash.
 export const toRestoreScript = (
-	destination: Pick<Destination, "accessKey" | "secretAccessKey">,
+	destination: Pick<
+		Destination,
+		"accessKey" | "secretAccessKey" | "encryptionKey"
+	>,
 	command: string,
-) => withS3Credentials(destination, `set -o pipefail;\n${command}`);
+	remote?: string,
+) => withS3Credentials(destination, `set -o pipefail;\n${command}`, remote);

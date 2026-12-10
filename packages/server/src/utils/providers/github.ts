@@ -8,7 +8,7 @@ import { TRPCError } from "@trpc/server";
 import { Octokit } from "octokit";
 import { quote } from "shell-quote";
 import type { z } from "zod";
-import { sourceRevisionSchema } from "./git";
+import { getGitTokenAuthConfig, sourceRevisionSchema } from "./git";
 
 export const DEFAULT_GITHUB_URL = "https://github.com";
 export const DEFAULT_GITHUB_API_URL = "https://api.github.com";
@@ -235,20 +235,21 @@ export const cloneGithubRepository = async ({
 	const repoclone = `${cloneBase.host}/${owner}/${repository}.git`;
 	command += `rm -rf ${outputPath};`;
 	command += `mkdir -p ${outputPath};`;
-	const cloneUrl = `${cloneBase.protocol}//oauth2:${token}@${repoclone}`;
+	const cloneUrl = `${cloneBase.protocol}//${repoclone}`;
 
 	command += `echo ${quote([`Cloning Repo ${repoclone} to ${outputPath}: ✅`])};`;
+	const authConfig = getGitTokenAuthConfig(cloneUrl, token);
 	if (expectedSourceRevision) {
 		command += `git init ${quote([outputPath])};`;
 		command += `git -C ${quote([outputPath])} remote add origin ${quote([String(cloneUrl ?? "")])};`;
-		command += `git -C ${quote([outputPath])} fetch --depth 1 origin ${quote([expectedSourceRevision])};`;
+		command += `git -C ${quote([outputPath])} ${authConfig} fetch --depth 1 origin ${quote([expectedSourceRevision])};`;
 		command += `git -C ${quote([outputPath])} checkout --detach FETCH_HEAD;`;
 		command += `test "$(git -C ${quote([outputPath])} rev-parse HEAD)" = ${quote([expectedSourceRevision])};`;
 		if (enableSubmodules) {
-			command += `git -C ${quote([outputPath])} submodule update --init --recursive;`;
+			command += `git -C ${quote([outputPath])} ${authConfig} submodule update --init --recursive;`;
 		}
 	} else {
-		command += `git clone --branch ${quote([String(branch ?? "")])} --depth 1 ${enableSubmodules ? "--recurse-submodules" : ""} ${quote([String(cloneUrl ?? "")])} ${quote([String(outputPath ?? "")])} --progress;`;
+		command += `git ${authConfig} clone --branch ${quote([String(branch ?? "")])} --depth 1 ${enableSubmodules ? "--recurse-submodules" : ""} ${quote([String(cloneUrl ?? "")])} ${quote([String(outputPath ?? "")])} --progress;`;
 	}
 
 	return command;

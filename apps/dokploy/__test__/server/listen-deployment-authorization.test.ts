@@ -40,6 +40,7 @@ vi.mock("ssh2", () => ({
 }));
 vi.mock("@dokploy/server", () => ({
 	IS_CLOUD: false,
+	isAuditStreamEnabled: () => false,
 	validateRequest: mocks.validateRequest,
 	findDeploymentLogLocation: mocks.findDeploymentLogLocation,
 	isInstallationOwner: mocks.isInstallationOwner,

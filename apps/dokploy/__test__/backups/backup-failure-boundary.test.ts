@@ -70,6 +70,7 @@ const destination = {
 
 vi.mock("@dokploy/server/services/destination", () => ({
 	findDestinationById: vi.fn(async () => destination),
+	findDestinationByIdForOrganization: vi.fn(async () => destination),
 }));
 
 const schedule = (

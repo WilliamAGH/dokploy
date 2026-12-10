@@ -14,7 +14,17 @@ vi.mock("@dokploy/server/utils/servers/remote-docker", () => ({
 	getRemoteDocker: getRemoteDockerMock,
 }));
 
-type Endpoints = Record<string, { IPAMConfig?: { IPv4Address?: string } }>;
+type Endpoints = Record<
+	string,
+	{ IPAMConfig?: { IPv4Address?: string }; IPAddress?: string }
+>;
+
+interface FakeContainer {
+	id: string;
+	name: string;
+	running: boolean;
+	endpoints: Endpoints;
+}
 
 /**
  * A daemon holding one Traefik at `current` on a network with the given IPAM
@@ -36,52 +46,118 @@ const fakeDocker = ({
 	startError?: string;
 }) => {
 	const created: Endpoints[] = [];
-	const removed: number[] = [];
+	const removed: string[] = [];
+	const containers: FakeContainer[] = current
+		? [
+				{
+					id: "old",
+					name: "dokploy-traefik",
+					running: true,
+					endpoints: {
+						"dokploy-network": {
+							IPAMConfig: { IPv4Address: current },
+							IPAddress: current,
+						},
+					},
+				},
+			]
+		: [];
+
+	const find = (ref: string) => {
+		const found = containers.find((c) => c.id === ref || c.name === ref);
+		if (!found) throw new Error(`No such container: ${ref}`);
+		return found;
+	};
+
+	const containerHandle = (ref: string) => ({
+		id: ref,
+		inspect: async () => {
+			const c = find(ref);
+			return {
+				Id: c.id,
+				State: {
+					Running: c.running,
+					Status: c.running ? "running" : "exited",
+					StartedAt: "steady",
+				},
+				NetworkSettings: { Networks: c.endpoints },
+			};
+		},
+		rename: async ({ name }: { name: string }) => {
+			const c = find(ref);
+			if (containers.some((other) => other !== c && other.name === name)) {
+				throw new Error(`Conflict: ${name} is already in use`);
+			}
+			if (c.running) {
+				throw new Error(`Cannot rename running container ${c.id}`);
+			}
+			c.name = name;
+		},
+		stop: async () => {
+			const c = find(ref);
+			c.running = false;
+		},
+		remove: async () => {
+			const c = find(ref);
+			removed.push(c.id);
+			containers.splice(containers.indexOf(c), 1);
+		},
+		start: async () => {
+			const c = find(ref);
+			if (startError) throw new Error(startError);
+			const address = c.endpoints["dokploy-network"]?.IPAMConfig?.IPv4Address;
+			if (address && taken.includes(address)) {
+				throw new Error(
+					"failed to set up container networking: Address already in use",
+				);
+			}
+			c.running = true;
+		},
+		logs: async () => Buffer.alloc(0),
+	});
+
 	const docker = {
-		pull: vi.fn().mockResolvedValue(undefined),
+		getImage: () => ({
+			inspect: async () => ({}),
+		}),
+		pull: vi.fn().mockResolvedValue("stream"),
+		modem: {
+			followProgress: (
+				_stream: unknown,
+				done: (error: Error | null, events: unknown[]) => void,
+			) => {
+				done(null, []);
+			},
+		},
 		getNetwork: () => ({
 			inspect: async () => {
 				if (networkUnreadable)
 					throw new Error("network dokploy-network not found");
 				return { IPAM: { Driver: "default", Config: [ipam] } };
 			},
+			connect: async () => undefined,
 		}),
 		createContainer: vi.fn(
-			async (options: { NetworkingConfig: { EndpointsConfig: Endpoints } }) => {
-				created.push(options.NetworkingConfig.EndpointsConfig);
+			async (options: {
+				name: string;
+				NetworkingConfig: { EndpointsConfig: Endpoints };
+			}) => {
+				if (containers.some((c) => c.name === options.name)) {
+					throw new Error(`Conflict: ${options.name} is already in use`);
+				}
+				const endpoints = options.NetworkingConfig.EndpointsConfig;
+				created.push(endpoints);
+				const id = `new-${created.length}`;
+				containers.push({
+					id,
+					name: options.name,
+					running: false,
+					endpoints,
+				});
+				return containerHandle(id);
 			},
 		),
-		getContainer: () => ({
-			// The old container's endpoint is gone once it is removed, as on a real daemon.
-			inspect: async () => {
-				if (removed.includes(0)) throw new Error("No such container");
-				return {
-					NetworkSettings: {
-						Networks: current
-							? {
-									"dokploy-network": {
-										IPAMConfig: { IPv4Address: current },
-										IPAddress: current,
-									},
-								}
-							: {},
-					},
-				};
-			},
-			remove: async () => {
-				removed.push(created.length);
-			},
-			start: async () => {
-				if (startError) throw new Error(startError);
-				const address =
-					created.at(-1)?.["dokploy-network"]?.IPAMConfig?.IPv4Address;
-				if (address && taken.includes(address)) {
-					throw new Error(
-						"failed to set up container networking: Address already in use",
-					);
-				}
-			},
-		}),
+		getContainer: (ref: string) => containerHandle(ref),
 	};
 	return { docker, created, removed };
 };
@@ -135,8 +211,8 @@ describe("initializeStandaloneTraefik network address", () => {
 			"10.0.1.253",
 			"10.0.1.252",
 		]);
-		// the old container, then each container whose attach failed
-		expect(fake.removed).toEqual([0, 1, 2]);
+		// each container whose attach failed, then the old backup once the new one stays up
+		expect(fake.removed).toEqual(["new-1", "new-2", "old"]);
 	});
 
 	it("attaches dynamically when every reserved attempt fails", async () => {

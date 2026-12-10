@@ -6,8 +6,9 @@ import { PooledDockerAgent } from "./ssh-connection";
 export const getRemoteDocker = async (serverId?: string | null) => {
 	if (!serverId) return docker;
 	const server = await findServerById(serverId);
-	if (!server.sshKeyId) return docker;
-	if (!server.sshKey) throw new Error("No SSH key available for this server");
+	if (!server.sshKeyId || !server.sshKey) {
+		throw new Error("No SSH key available for this server");
+	}
 	// Requests ride the server's pooled SSH connection; host and port only fill
 	// the HTTP request line, since the agent supplies the connection. Dockerode
 	// hands these options to docker-modem, which reads `agent`; Dockerode's own
