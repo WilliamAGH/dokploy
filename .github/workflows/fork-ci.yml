@@ -60,14 +60,18 @@ jobs:
         run: pnpm --filter=./apps/dokploy exec vitest run --config __test__/vitest.config.ts
 
       - name: Verify generated OpenAPI
+        env:
+          DATABASE_URL: postgres://openapi@127.0.0.1:1/openapi
         run: |
+          BETTER_AUTH_SECRET=$(openssl rand -hex 32)
+          export BETTER_AUTH_SECRET
           rm openapi.json
           pnpm generate:openapi
           test -s openapi.json
           git diff --exit-code -- openapi.json
 
       - name: Publish generated OpenAPI
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
         with:
           name: openapi-${{ github.sha }}
           path: openapi.json

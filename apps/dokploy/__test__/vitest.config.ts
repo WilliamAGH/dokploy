@@ -1,5 +1,4 @@
 import path from "node:path";
-import tsconfigPaths from "vite-tsconfig-paths";
 import { defineConfig } from "vitest/config";
 
 // *.real.test.ts run Docker, git and builders for real and take minutes, so they get their own command.
@@ -23,7 +22,7 @@ export default defineConfig({
 		isolate: false,
 		// The first test of a file pays for importing @dokploy/server after resetModules.
 		testTimeout: 20_000,
-		setupFiles: [path.resolve(__dirname, "setup.ts")],
+		setupFiles: [path.resolve(import.meta.dirname, "setup.ts")],
 	},
 	define: {
 		"process.env": {
@@ -34,15 +33,11 @@ export default defineConfig({
 			GOOGLE_CLIENT_SECRET: "test",
 		},
 	},
-	plugins: [
-		tsconfigPaths({
-			projects: [path.resolve(__dirname, "../tsconfig.json")],
-		}),
-	],
 	resolve: {
+		tsconfigPaths: true,
 		alias: {
 			"@dokploy/server": path.resolve(
-				__dirname,
+				import.meta.dirname,
 				"../../../packages/server/src",
 			),
 		},
