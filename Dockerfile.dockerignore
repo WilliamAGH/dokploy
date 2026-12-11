@@ -6,4 +6,10 @@
 **/.docker
 **/.tanstack
 **/.env
+**/.env.*
+!**/.env.example
+!apps/dokploy/.env.production.example
+**/.credentials
+**/*.pem
 **/*.tsbuildinfo
+.worktrees/

@@ -6,6 +6,9 @@ node_modules
 .pnp.js
 .docker
 
+# Detached task checkouts
+.worktrees/
+
 # Local env files
 .env
 .env.local

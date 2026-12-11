@@ -30,10 +30,11 @@ RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store \
     --mount=type=cache,id=corepack-${TARGETARCH},target=/root/.cache/node/corepack \
     pnpm --filter=./apps/dokploy --prod deploy --legacy /prod/app
 
-# Optional peers pnpm auto-installs for better-auth/drizzle adapters Dokploy never loads (Next, Prisma, SQLite, PGlite...).
+# The server runs the bundle built above; it does not need the optional adapters' build tools.
 RUN cd /prod/app/node_modules/.pnpm && rm -rf \
     next@* @next+* prisma@* @prisma+* effect@* typescript@* @typescript+* \
-    @electric-sql+pglite@* better-sqlite3@* sharp@* @img+* rolldown@* @rolldown+* drizzle-kit@*
+    @electric-sql+pglite@* better-sqlite3@* sharp@* @img+* rolldown@* @rolldown+* drizzle-kit@* \
+    esbuild@* @esbuild+*
 
 FROM base AS dokploy
 ARG MONITORING_IMAGE=""
@@ -48,7 +49,7 @@ RUN install -m 0755 -d /etc/apt/keyrings \
     && curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list \
     && apt-get update \
-    && apt-get install -y docker-ce-cli=5:28.5.2-1~debian.12~bookworm docker-buildx-plugin docker-compose-plugin \
+    && apt-get install -y docker-ce-cli=5:29.3.0-1~debian.12~bookworm docker-buildx-plugin docker-compose-plugin \
     && rm -rf /var/lib/apt/lists/* \
     && curl https://rclone.org/install.sh | bash
 
@@ -59,8 +60,24 @@ RUN curl -sSL https://nixpacks.com/install.sh -o install.sh \
     && rm install.sh \
     && pnpm install -g tsx
 
-ARG RAILPACK_VERSION=0.15.4
-RUN curl -sSL https://railpack.com/install.sh | bash
+ARG TARGETARCH
+RUN set -eu; \
+    version=0.21.0; \
+    case "$TARGETARCH" in \
+        amd64) arch=x86_64; sha256=a65f8fe9d9b726a48e2e45d30b4f60dc33d66f654fc9f44b1a01be30bd5afe48 ;; \
+        arm64) arch=arm64; sha256=88286ad6f947fd67e7e62432c80da1cae7dc99e1e16a5dfa3bd8048afb9d2c34 ;; \
+        *) printf 'Unsupported Railpack architecture: %s\n' "$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    archive=$(mktemp); \
+    curl -fsSL --connect-timeout 15 --max-time 120 \
+        "https://github.com/railwayapp/railpack/releases/download/v${version}/railpack-v${version}-${arch}-unknown-linux-musl.tar.gz" \
+        -o "$archive"; \
+    printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -; \
+    tar -xOzf "$archive" railpack > /usr/local/bin/railpack; \
+    chmod 755 /usr/local/bin/railpack; \
+    install -d /usr/share/doc/railpack; \
+    tar -xOzf "$archive" LICENSE > /usr/share/doc/railpack/copyright; \
+    rm -f "$archive"
 
 COPY --from=buildpacksio/pack:0.40.11 /usr/local/bin/pack /usr/local/bin/pack
 
