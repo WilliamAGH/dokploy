@@ -16,7 +16,7 @@ const reply = (
 ) => {
 	mocks.exec.mockImplementation((_serverId: string, command: string) =>
 		Promise.resolve({
-			stdout: command.includes("docker run --rm")
+			stdout: command.includes("inotify-scan")
 				? `limits\t524288\t128\t16384\ndaemon\t0\n${rows}${complete ? "end\n" : ""}`
 				: JSON.stringify({
 						containerCount: 3,

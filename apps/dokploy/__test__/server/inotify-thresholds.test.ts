@@ -237,4 +237,165 @@ describe("inotify threshold notifications", () => {
 
 		expect(mocks.sendServerThresholdNotifications).not.toHaveBeenCalled();
 	});
+
+	it("scans shared physical hosts once per tick while alerting each organization with independent cooldowns", async () => {
+		vi.useFakeTimers();
+		vi.setSystemTime(new Date("2026-09-15T00:00:00Z"));
+		const sharedServerOrgA = {
+			serverId: "server-org-a",
+			organizationId: "org-a",
+			name: "shared-host (org-a)",
+			ipAddress: "192.0.2.10",
+			port: 22,
+		};
+		const sharedServerOrgB = {
+			serverId: "server-org-b",
+			organizationId: "org-b",
+			name: "shared-host (org-b)",
+			ipAddress: "192.0.2.10",
+			port: 22,
+		};
+		mocks.findServers.mockResolvedValue([sharedServerOrgA, sharedServerOrgB]);
+		mocks.getInotifyUsage.mockImplementation((serverId?: string) =>
+			Promise.resolve(
+				usage({
+					users: serverId
+						? [
+								{
+									uid: 1000,
+									username: null,
+									currentInstances: 10,
+									descriptorReferences: 12,
+								},
+							]
+						: [],
+				}),
+			),
+		);
+		const { checkInotifyThresholds } = await loadThresholds();
+
+		await checkInotifyThresholds();
+
+		expect(mocks.getInotifyUsage).toHaveBeenCalledTimes(2);
+		expect(mocks.getInotifyUsage).toHaveBeenCalledWith("server-org-a");
+		expect(mocks.getInotifyUsage).toHaveBeenCalledWith(undefined);
+		expect(mocks.getInotifyUsage).not.toHaveBeenCalledWith("server-org-b");
+		expect(mocks.sendServerThresholdNotifications).toHaveBeenCalledTimes(2);
+		expect(mocks.sendServerThresholdNotifications).toHaveBeenCalledWith(
+			"org-a",
+			expect.objectContaining({
+				ServerName: "shared-host (org-a)",
+				Type: "Inotify",
+			}),
+		);
+		expect(mocks.sendServerThresholdNotifications).toHaveBeenCalledWith(
+			"org-b",
+			expect.objectContaining({
+				ServerName: "shared-host (org-b)",
+				Type: "Inotify",
+			}),
+		);
+
+		mocks.getInotifyUsage.mockClear();
+		mocks.sendServerThresholdNotifications.mockClear();
+
+		const sharedServerOrgC = {
+			serverId: "server-org-c",
+			organizationId: "org-c",
+			name: "shared-host (org-c)",
+			ipAddress: "192.0.2.10",
+			port: 22,
+		};
+		mocks.findServers.mockResolvedValue([
+			sharedServerOrgA,
+			sharedServerOrgB,
+			sharedServerOrgC,
+		]);
+		vi.advanceTimersByTime(10 * 60_000);
+
+		await checkInotifyThresholds();
+
+		expect(mocks.getInotifyUsage).toHaveBeenCalledTimes(2);
+		expect(mocks.getInotifyUsage).toHaveBeenCalledWith("server-org-a");
+		expect(
+			mocks.sendServerThresholdNotifications,
+		).toHaveBeenCalledExactlyOnceWith(
+			"org-c",
+			expect.objectContaining({
+				ServerName: "shared-host (org-c)",
+				Type: "Inotify",
+			}),
+		);
+	});
+
+	it("polls at most one representative per host on failure and rotates to the next organization row on the next tick", async () => {
+		const sharedServerOrgA = {
+			serverId: "server-org-a",
+			organizationId: "org-a",
+			name: "shared-host (org-a)",
+			ipAddress: "192.0.2.20",
+			port: 22,
+		};
+		const sharedServerOrgB = {
+			serverId: "server-org-b",
+			organizationId: "org-b",
+			name: "shared-host (org-b)",
+			ipAddress: "192.0.2.20",
+			port: 22,
+		};
+		mocks.findServers.mockResolvedValue([sharedServerOrgA, sharedServerOrgB]);
+		mocks.getInotifyUsage.mockImplementation((serverId?: string) => {
+			if (serverId === "server-org-a") {
+				return Promise.resolve(
+					usage({ error: "ssh key rejected", maxInstances: 0 }),
+				);
+			}
+			if (serverId === "server-org-b") {
+				return Promise.resolve(
+					usage({
+						users: [
+							{
+								uid: 1000,
+								username: null,
+								currentInstances: 10,
+								descriptorReferences: 10,
+							},
+						],
+					}),
+				);
+			}
+			return Promise.resolve(usage());
+		});
+		const { checkInotifyThresholds } = await loadThresholds();
+
+		// Tick 1: tries server-org-a only once; does not multiply timeouts by trying server-org-b in the same tick.
+		await checkInotifyThresholds();
+		expect(mocks.getInotifyUsage).toHaveBeenCalledTimes(2);
+		expect(mocks.getInotifyUsage).toHaveBeenCalledWith("server-org-a");
+		expect(mocks.getInotifyUsage).not.toHaveBeenCalledWith("server-org-b");
+		expect(mocks.sendServerThresholdNotifications).not.toHaveBeenCalled();
+
+		mocks.getInotifyUsage.mockClear();
+
+		// Tick 2: rotates to server-org-b, succeeds, and delivers alerts to both organizations.
+		await checkInotifyThresholds();
+		expect(mocks.getInotifyUsage).toHaveBeenCalledTimes(2);
+		expect(mocks.getInotifyUsage).toHaveBeenCalledWith("server-org-b");
+		expect(mocks.getInotifyUsage).not.toHaveBeenCalledWith("server-org-a");
+		expect(mocks.sendServerThresholdNotifications).toHaveBeenCalledTimes(2);
+		expect(mocks.sendServerThresholdNotifications).toHaveBeenCalledWith(
+			"org-a",
+			expect.objectContaining({
+				ServerName: "shared-host (org-a)",
+				Type: "Inotify",
+			}),
+		);
+		expect(mocks.sendServerThresholdNotifications).toHaveBeenCalledWith(
+			"org-b",
+			expect.objectContaining({
+				ServerName: "shared-host (org-b)",
+				Type: "Inotify",
+			}),
+		);
+	});
 });
