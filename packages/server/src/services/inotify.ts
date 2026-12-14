@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import { getMonitoringImage } from "../setup/monitoring-setup";
 import { execAsync, execAsyncRemote } from "../utils/process/execAsync";
 
@@ -19,27 +18,67 @@ export interface InotifyUsage {
 	error?: string;
 }
 
+const CONTAINER_NAME = "dokploy-inotify-scanner";
 const SCAN_LABEL = "dev.dokploy.inotify-scan=1";
+const IMAGE_LABEL_KEY = "dev.dokploy.inotify-image";
+const SAFE_IMAGE_REF = /^[A-Za-z0-9][A-Za-z0-9._:/@-]*$/;
+
+const getValidatedMonitoringImage = (): string => {
+	const image = getMonitoringImage().trim();
+	if (!SAFE_IMAGE_REF.test(image)) {
+		throw new Error(`Invalid monitoring image reference: ${image}`);
+	}
+	return image;
+};
 
 const buildCommand = (remote: boolean) => {
-	const name = `dokploy-inotify-${randomUUID()}`;
+	const image = getValidatedMonitoringImage();
 	// The reader shares the host PID namespace because kcmp(2) resolves its
 	// process arguments in the caller's namespace; PIDs read from the bind-
 	// mounted /proc mean nothing without it. Everything else stays dropped.
-	// A daemon stalled past the run's timeout can kill the client between
-	// create and start and outlast the trap, leaving a Created container each
-	// minute; every scan therefore prunes its label's stopped containers that
-	// are old enough to belong to no live scan.
+	// Keeping one persistent container per host avoids per-minute container
+	// create/rm churn and overlayfs sync write amplification; the cold path
+	// only runs on first start, host reboot, container failure, or image change.
 	return `set -eu
-name=${name}
-trap 'timeout -k 2 30 docker rm -f "$name" >/dev/null 2>&1 || true' EXIT HUP INT TERM
-timeout -k 2 10 docker container prune --force --filter label=${SCAN_LABEL} --filter until=5m >/dev/null 2>&1 || true
+name=${CONTAINER_NAME}
+image='${image}'
+expected="true $image"
+nl='
+'
+${remote ? "printf 'execution\\t%s\\n' \"$(id -ru)\"\n" : ""}inspect_scanner() {
+	timeout -k 2 10 docker inspect --format '{{.State.Running}} {{index .Config.Labels "${IMAGE_LABEL_KEY}"}}' "$name" 2>/dev/null || true
+}
+run_scan() {
+	out=$(timeout -k 3 60 docker exec "$name" ./main inotify-scan 2>/dev/null | head -c 65537)
+	case "$out" in
+		*"\${nl}end")
+			printf '%s\\n' "$out"
+			return 0
+			;;
+	esac
+	return 1
+}
+if [ "$(inspect_scanner)" = "$expected" ]; then
+	if run_scan; then
+		exit 0
+	fi
+	timeout -k 2 30 docker rm -f "$name" >/dev/null 2>&1 || true
+fi
 security=$(timeout -k 2 10 docker info --format '{{json .SecurityOptions}}')
 case "$security" in *name=rootless*|*name=userns*) exit 2 ;; esac
 set -- --security-opt no-new-privileges
 case "$security" in *name=apparmor*) set -- "$@" --security-opt apparmor=unconfined ;; esac
-${remote ? "printf 'execution\\t%s\\n' \"$(id -ru)\"" : ""}
-timeout -k 3 60 docker run --rm --name "$name" --label ${SCAN_LABEL} --pid host --network none --read-only --cap-drop ALL --cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH --pids-limit 64 --memory 64m --cpus 0.5 --log-driver none --mount type=bind,src=/proc,dst=/host/proc,readonly "$@" ${getMonitoringImage()} ./main inotify-scan 2>/dev/null | head -c 65537
+if [ "$(inspect_scanner)" != "$expected" ]; then
+	stale=$(timeout -k 2 10 docker ps -aq --filter label=${SCAN_LABEL} 2>/dev/null || true)
+	if [ -n "$stale" ]; then
+		timeout -k 2 30 docker rm -f $stale >/dev/null 2>&1 || true
+	fi
+	timeout -k 2 30 docker rm -f "$name" >/dev/null 2>&1 || true
+	if ! timeout -k 3 60 docker run -d --name "$name" --restart unless-stopped --label ${SCAN_LABEL} --label "${IMAGE_LABEL_KEY}=$image" --pid host --network none --read-only --cap-drop ALL --cap-add SYS_PTRACE --cap-add DAC_READ_SEARCH --pids-limit 64 --memory 64m --cpus 0.5 --log-driver none --mount type=bind,src=/proc,dst=/host/proc,readonly "$@" "$image" ./main inotify-wait >/dev/null 2>&1; then
+		[ "$(inspect_scanner)" = "$expected" ]
+	fi
+fi
+timeout -k 3 60 docker exec "$name" ./main inotify-scan 2>/dev/null | head -c 65537
 `;
 };
 

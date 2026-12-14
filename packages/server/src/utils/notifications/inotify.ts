@@ -7,6 +7,24 @@ import { getInotifyUsage } from "../../services/inotify";
 import { getWebServerSettings } from "../../services/web-server-settings";
 import { sendServerThresholdNotifications } from "./server-threshold";
 
+interface InotifyTarget {
+	serverId?: string;
+	organizationId: string;
+	name: string;
+	ipAddress?: string | null;
+	port?: number | null;
+}
+
+// Multiple organizations can register the same physical machine; group by
+// remote endpoint so each host is scanned once per tick while still alerting
+// every registered server row independently.
+const hostKey = (target: InotifyTarget): string => {
+	if (!target.serverId) return "local";
+	const ip = target.ipAddress?.trim();
+	if (!ip) return `server:${target.serverId}`;
+	return `host:${ip.toLowerCase()}|${target.port ?? 22}`;
+};
+
 const lastAlerts = new Map<string, Map<number, number>>();
 let checking = false;
 
@@ -20,13 +38,15 @@ export const checkInotifyThresholds = async () => {
 				eq(server.serverType, "deploy"),
 				isNotNull(server.sshKeyId),
 			),
-			columns: { serverId: true, organizationId: true, name: true },
+			columns: {
+				serverId: true,
+				organizationId: true,
+				name: true,
+				ipAddress: true,
+				port: true,
+			},
 		});
-		const targets: Array<{
-			serverId?: string;
-			organizationId: string;
-			name: string;
-		}> = [...servers];
+		const targets: InotifyTarget[] = [...servers];
 		try {
 			const settings = await getWebServerSettings();
 			const organizationId =
@@ -41,36 +61,64 @@ export const checkInotifyThresholds = async () => {
 		const active = new Set(targets.map((target) => target.serverId ?? "local"));
 		for (const key of lastAlerts.keys())
 			if (!active.has(key)) lastAlerts.delete(key);
+		const groups = new Map<string, InotifyTarget[]>();
+		for (const target of targets) {
+			const groupKey = hostKey(target);
+			const group = groups.get(groupKey);
+			if (group) {
+				group.push(target);
+			} else {
+				groups.set(groupKey, [target]);
+			}
+		}
 		await Promise.allSettled(
-			targets.map(async (target) => {
-				const key = target.serverId ?? "local";
-				const usage = await getInotifyUsage(target.serverId);
+			[...groups.values()].map(async (groupTargets) => {
+				const representative = groupTargets[0]!;
+				let usage = await getInotifyUsage(representative.serverId);
 				if (usage.error || usage.maxInstances <= 0) {
-					console.error(`Inotify usage unavailable for ${key}.`);
+					for (const fallback of groupTargets.slice(1)) {
+						const next = await getInotifyUsage(fallback.serverId);
+						if (!next.error && next.maxInstances > 0) {
+							usage = next;
+							break;
+						}
+					}
+				}
+				if (usage.error || usage.maxInstances <= 0) {
+					console.error(
+						`Inotify usage unavailable for ${representative.serverId ?? "local"}.`,
+					);
 					return;
 				}
-				const alerts = lastAlerts.get(key) ?? new Map<number, number>();
-				lastAlerts.set(key, alerts);
-				const exceeded = usage.users.filter(
-					(user) => user.currentInstances >= usage.maxInstances,
+				await Promise.allSettled(
+					groupTargets.map(async (target) => {
+						const key = target.serverId ?? "local";
+						const alerts = lastAlerts.get(key) ?? new Map<number, number>();
+						lastAlerts.set(key, alerts);
+						const exceeded = usage.users.filter(
+							(user) => user.currentInstances >= usage.maxInstances,
+						);
+						for (const uid of alerts.keys())
+							if (!exceeded.some((user) => user.uid === uid))
+								alerts.delete(uid);
+						for (const user of exceeded) {
+							const now = Date.now();
+							const previous = alerts.get(user.uid);
+							if (previous !== undefined && now - previous < 30 * 60_000)
+								continue;
+							await sendServerThresholdNotifications(target.organizationId, {
+								Type: "Inotify",
+								Value: (100 * user.currentInstances) / usage.maxInstances,
+								Threshold: 100,
+								Message: `Host UID ${user.uid} holds ${user.currentInstances} inotify instances across ${user.descriptorReferences} descriptors (limit ${usage.maxInstances}). At the limit, new file watchers can fail, disrupting log collection or app startup. Existing watchers usually keep running.`,
+								Timestamp: new Date(now).toISOString(),
+								Token: "",
+								ServerName: target.name,
+							});
+							alerts.set(user.uid, now);
+						}
+					}),
 				);
-				for (const uid of alerts.keys())
-					if (!exceeded.some((user) => user.uid === uid)) alerts.delete(uid);
-				for (const user of exceeded) {
-					const now = Date.now();
-					const previous = alerts.get(user.uid);
-					if (previous !== undefined && now - previous < 30 * 60_000) continue;
-					await sendServerThresholdNotifications(target.organizationId, {
-						Type: "Inotify",
-						Value: (100 * user.currentInstances) / usage.maxInstances,
-						Threshold: 100,
-						Message: `Host UID ${user.uid} holds ${user.currentInstances} inotify instances across ${user.descriptorReferences} descriptors (limit ${usage.maxInstances}). At the limit, new file watchers can fail, disrupting log collection or app startup. Existing watchers usually keep running.`,
-						Timestamp: new Date(now).toISOString(),
-						Token: "",
-						ServerName: target.name,
-					});
-					alerts.set(user.uid, now);
-				}
 			}),
 		);
 	} finally {

@@ -157,3 +157,28 @@ func TestStartPeriodicLoopSkipsTicksWhenPreCancelled(t *testing.T) {
 	default:
 	}
 }
+
+func TestRunInotifyWaitReturnsNilOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runInotifyWait(ctx)
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("runInotifyWait exited before cancellation: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("expected nil error on cancellation, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for runInotifyWait to return")
+	}
+}
