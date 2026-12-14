@@ -20,6 +20,9 @@ import type {
 } from "dockerode";
 import { parse, stringify } from "yaml";
 import { paths } from "../constants";
+import { getSwarmServiceDesiredTasks } from "../utils/docker/swarm-state";
+import { waitForSwarmServiceUpdate } from "../utils/docker/swarm-update";
+import { getSwarmServiceUpdateTimeoutMs } from "../utils/docker/swarm-update-timeout";
 import { sleep } from "../utils/process/execAsync";
 import { getRemoteDocker } from "../utils/servers/remote-docker";
 import type { FileConfig } from "../utils/traefik/file-types";
@@ -591,14 +594,37 @@ export const initializeTraefikService = async ({
 			};
 		}
 		await ensureSwarmTraefikDiscovery(docker);
+		const previousVersion = Number(inspect.Version.Index);
+		const expectedForceUpdate = (previousTask?.ForceUpdate ?? 0) + 1;
 		await service.update({
-			version: Number.parseInt(inspect.Version.Index, 10),
+			version: previousVersion,
 			...update,
 			TaskTemplate: {
 				...update.TaskTemplate,
-				ForceUpdate: (previousTask?.ForceUpdate ?? 0) + 1,
+				ForceUpdate: expectedForceUpdate,
 			},
 		});
+		const expectedTaskCount = update.Mode?.Replicated?.Replicas;
+		if (preserveSettings) {
+			const resolveTaskCount = () =>
+				getSwarmServiceDesiredTasks(docker, service.id, "service");
+			const replicas = expectedTaskCount ?? (await resolveTaskCount());
+			await waitForSwarmServiceUpdate(docker, service, {
+				expectedForceUpdate,
+				expectedTaskCount,
+				resolveExpectedTaskCount:
+					expectedTaskCount === undefined ? resolveTaskCount : undefined,
+				keyTasksByNode: Boolean(update.Mode?.Global),
+				previousVersion,
+				timeoutMs: getSwarmServiceUpdateTimeoutMs({
+					replicas,
+					taskTemplate: update.TaskTemplate,
+					updateConfig: update.UpdateConfig,
+					rollbackTaskTemplate: previousTask,
+					rollbackConfig: inspect.Spec.RollbackConfig,
+				}),
+			});
+		}
 		console.log("Traefik Updated ✅");
 	} else {
 		await ensureSwarmTraefikDiscovery(docker);
