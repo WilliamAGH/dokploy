@@ -26,6 +26,7 @@ const hostKey = (target: InotifyTarget): string => {
 };
 
 const lastAlerts = new Map<string, Map<number, number>>();
+const hostCursor = new Map<string, number>();
 let checking = false;
 
 export const checkInotifyThresholds = async () => {
@@ -71,20 +72,17 @@ export const checkInotifyThresholds = async () => {
 				groups.set(groupKey, [target]);
 			}
 		}
+		for (const key of hostCursor.keys())
+			if (!groups.has(key)) hostCursor.delete(key);
 		await Promise.allSettled(
-			[...groups.values()].map(async (groupTargets) => {
-				const representative = groupTargets[0]!;
-				let usage = await getInotifyUsage(representative.serverId);
+			[...groups.entries()].map(async ([groupKey, groupTargets]) => {
+				const idx = (hostCursor.get(groupKey) ?? 0) % groupTargets.length;
+				const representative = groupTargets[idx]!;
+				const usage = await getInotifyUsage(representative.serverId);
 				if (usage.error || usage.maxInstances <= 0) {
-					for (const fallback of groupTargets.slice(1)) {
-						const next = await getInotifyUsage(fallback.serverId);
-						if (!next.error && next.maxInstances > 0) {
-							usage = next;
-							break;
-						}
+					if (groupTargets.length > 1) {
+						hostCursor.set(groupKey, (idx + 1) % groupTargets.length);
 					}
-				}
-				if (usage.error || usage.maxInstances <= 0) {
 					console.error(
 						`Inotify usage unavailable for ${representative.serverId ?? "local"}.`,
 					);

@@ -24,38 +24,22 @@ import (
 )
 
 func main() {
-	// The Dokploy control plane runs this image as a persistent host inotify
-	// reader (long-lived `inotify-wait` container polled via `docker exec ...
-	// inotify-scan`), which needs no metrics configuration.
-	if len(os.Args) > 1 {
-		switch os.Args[1] {
-		case "inotify-scan":
-			root := "/host/proc"
-			if len(os.Args) > 2 {
-				root = os.Args[2]
-			}
-			if err := inotify.Scan(root, os.Stdout); err != nil {
-				log.Fatal(err)
-			}
-			return
-		case "inotify-wait":
-			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-			defer stop()
-			if err := runInotifyWait(ctx); err != nil {
-				log.Fatal(err)
-			}
-			return
+	// The Dokploy control plane runs this image as a throwaway container to read
+	// the host's inotify usage; that reader needs no metrics configuration.
+	if len(os.Args) > 1 && os.Args[1] == "inotify-scan" {
+		root := "/host/proc"
+		if len(os.Args) > 2 {
+			root = os.Args[2]
 		}
+		if err := inotify.Scan(root, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 
 	if err := run(); err != nil {
 		log.Fatal(err)
 	}
-}
-
-func runInotifyWait(ctx context.Context) error {
-	<-ctx.Done()
-	return nil
 }
 
 func run() error {

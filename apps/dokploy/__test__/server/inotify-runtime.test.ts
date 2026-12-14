@@ -140,11 +140,15 @@ describe("shared host inotify collector", () => {
 		await getInotifyUsage("remote-id");
 		const command = mocks.remote.mock.calls[0]?.[1] as string;
 		expect(command).toContain("name=dokploy-inotify-scanner");
+		expect(command).toContain("{{.State.Status}}");
 		expect(command).toContain("dev.dokploy.inotify-image");
 		expect(command).toContain('docker exec "$name" ./main inotify-scan');
-		expect(command).toContain("./main inotify-wait");
+		expect(command).toContain(
+			`/bin/sh -c 'trap "exit 0" INT TERM; while :; do sleep 3600 & wait $!; done'`,
+		);
 		expect(command).not.toContain("docker run --rm");
 		expect(command).not.toContain("docker container prune");
+		expect(command).not.toContain("inotify-wait");
 		expect(command).not.toMatch(/dokploy-inotify-[0-9a-f-]{36}/);
 
 		process.env.MONITORING_IMAGE = "dokploy/monitoring:latest; touch /tmp/pwn";
@@ -153,14 +157,19 @@ describe("shared host inotify collector", () => {
 		expect(mocks.local).not.toHaveBeenCalled();
 	});
 
-	it("runs zero container creates on steady-state polls and recreates only on image change or exec failure", async () => {
+	it("runs zero container creates on steady-state polls and recreates only on image change, non-running status, or exec failure", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "dokploy-inotify-test-"));
 		const logFile = join(dir, "docker.log");
 		const stateFile = join(dir, "scanner.state");
+		const cidFile = join(dir, "scanner.cid");
+		const imageIdFile = join(dir, "image.id");
+		const legacyFile = join(dir, "legacy.exists");
 		const failOnceFile = join(dir, "fail-next-exec");
 		const timeoutBin = join(dir, "timeout");
 		const dockerBin = join(dir, "docker");
 		try {
+			writeFileSync(imageIdFile, "sha256:img-v1\n");
+			writeFileSync(legacyFile, "1");
 			writeFileSync(
 				timeoutBin,
 				'#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\n  case "$1" in\n    -k) shift 2 ;;\n    *) shift; break ;;\n  esac\ndone\nexec "$@"\n',
@@ -174,20 +183,45 @@ cmd=$1
 shift
 printf '%s %s\\n' "$cmd" "$*" >> "${logFile}"
 case "$cmd" in
+	image)
+		cat "${imageIdFile}"
+		;;
 	inspect)
-		if [ -f "${stateFile}" ]; then
-			cat "${stateFile}"
-		else
-			exit 1
-		fi
+		case "$*" in
+			*"{{.Id}}"*)
+				if [ -f "${cidFile}" ]; then
+					cat "${cidFile}"
+				else
+					exit 1
+				fi
+				;;
+			*)
+				if [ -f "${stateFile}" ]; then
+					cat "${stateFile}"
+				else
+					exit 1
+				fi
+				;;
+		esac
 		;;
 	info)
 		printf '["name=seccomp,profile=builtin","name=apparmor"]\\n'
 		;;
 	ps)
+		if [ -f "${legacyFile}" ]; then
+			printf 'legacy123456 dokploy-inotify-legacy\\n'
+		fi
+		if [ -f "${cidFile}" ]; then
+			printf '%s dokploy-inotify-scanner\\n' "$(cat "${cidFile}")"
+		fi
 		;;
 	rm)
-		rm -f "${stateFile}"
+		for arg in "$@"; do
+			case "$arg" in
+				legacy123456) rm -f "${legacyFile}" ;;
+				dokploy-inotify-scanner) rm -f "${stateFile}" "${cidFile}" ;;
+			esac
+		done
 		;;
 	run)
 		img=""
@@ -202,8 +236,11 @@ case "$cmd" in
 				*) shift ;;
 			esac
 		done
-		printf 'true %s\\n' "$img" > "${stateFile}"
-		printf 'scanner-container-id\\n'
+		img_id=$(cat "${imageIdFile}")
+		cid="cid-$(date +%s)-$$"
+		printf '%s\\n' "$cid" > "${cidFile}"
+		printf 'running %s %s\\n' "$img_id" "$img" > "${stateFile}"
+		printf '%s\\n' "$cid"
 		;;
 	exec)
 		if [ -f "${failOnceFile}" ]; then
@@ -236,7 +273,7 @@ esac
 					.filter(Boolean)
 					.map((line) => line.split(" ")[0]);
 
-			process.env.MONITORING_IMAGE = "ghcr.io/example/dokploy-monitoring:v1";
+			process.env.MONITORING_IMAGE = "dokploy/monitoring:canary";
 			const cold = await getInotifyUsage();
 			expect(cold.error).toBeUndefined();
 			expect(cold.users).toEqual([
@@ -249,29 +286,66 @@ esac
 			]);
 			expect(readOps()).toContain("run");
 			expect(readOps()).toContain("exec");
+			const coldLog = readFileSync(logFile, "utf8");
+			expect(coldLog).toContain("rm -f legacy123456");
 
 			writeFileSync(logFile, "");
 			const warm = await getInotifyUsage();
 			expect(warm.error).toBeUndefined();
-			expect(readOps()).toEqual(["inspect", "exec"]);
+			expect(readOps()).toEqual(["image", "inspect", "exec"]);
 
+			// Mutable-tag update: same :canary tag, new image ID -> recreates scanner.
 			writeFileSync(logFile, "");
-			process.env.MONITORING_IMAGE = "ghcr.io/example/dokploy-monitoring:v2";
-			const upgraded = await getInotifyUsage();
-			expect(upgraded.error).toBeUndefined();
+			writeFileSync(imageIdFile, "sha256:img-v2\n");
+			const rotated = await getInotifyUsage();
+			expect(rotated.error).toBeUndefined();
 			expect(readOps()).toContain("rm");
 			expect(readOps()).toContain("run");
 			expect(readFileSync(stateFile, "utf8").trim()).toBe(
-				"true ghcr.io/example/dokploy-monitoring:v2",
+				"running sha256:img-v2 dokploy/monitoring:canary",
 			);
 
+			// Non-running (paused/restarting) status is treated as unhealthy and recreated.
+			writeFileSync(logFile, "");
+			writeFileSync(
+				stateFile,
+				"restarting sha256:img-v2 dokploy/monitoring:canary\n",
+			);
+			const restarted = await getInotifyUsage();
+			expect(restarted.error).toBeUndefined();
+			expect(readOps()).toContain("run");
+			expect(readFileSync(stateFile, "utf8").trim()).toBe(
+				"running sha256:img-v2 dokploy/monitoring:canary",
+			);
+
+			// Hot-path exec failure falls through to locked recreation in the same poll.
 			writeFileSync(logFile, "");
 			writeFileSync(failOnceFile, "1");
 			const recovered = await getInotifyUsage();
 			expect(recovered.error).toBeUndefined();
 			expect(readOps()).toContain("run");
 			expect(readOps().filter((op) => op === "exec")).toHaveLength(2);
+
+			// Concurrent cold-start callers serialize on the host lock and create the container once.
+			rmSync(stateFile, { force: true });
+			rmSync(cidFile, { force: true });
+			writeFileSync(logFile, "");
+			mocks.remote.mockImplementation((_id: string, command: string) =>
+				runShell(command),
+			);
+			const [firstConcurrent, secondConcurrent] = await Promise.all([
+				getInotifyUsage("host-row-a"),
+				getInotifyUsage("host-row-b"),
+			]);
+			expect(firstConcurrent.error).toBeUndefined();
+			expect(secondConcurrent.error).toBeUndefined();
+			expect(readOps().filter((op) => op === "run")).toHaveLength(1);
+			expect(readOps().filter((op) => op === "exec")).toHaveLength(2);
 		} finally {
+			rmSync("/tmp/dokploy-inotify-scanner.lock", {
+				recursive: true,
+				force: true,
+			});
 			rmSync(dir, { recursive: true, force: true });
 		}
 	});
