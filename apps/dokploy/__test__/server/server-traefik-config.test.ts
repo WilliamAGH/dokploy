@@ -29,7 +29,7 @@ afterEach(() => {
 	}
 });
 
-const makeSandbox = (swarmRole: string) => {
+const makeSandbox = (swarmRole: string, traefikRunning = false) => {
 	const dir = mkdtempSync(path.join(tmpdir(), "dokploy-traefik-step-"));
 	sandboxes.push(dir);
 	const binDir = path.join(dir, "bin");
@@ -40,6 +40,7 @@ const makeSandbox = (swarmRole: string) => {
 		`#!/bin/sh
 echo "$*" >> "${dockerLog}"
 if [ "$1" = "info" ]; then echo "${swarmRole}"; fi
+if [ "$1" = "inspect" ] && [ "$2" = "--format" ]; then echo "${traefikRunning}"; fi
 exit 0
 `,
 	);
@@ -56,8 +57,12 @@ exit 0
 	return { dir, run, dockerCalls };
 };
 
-const runStep = (swarmRole: string, existingConfig?: string) => {
-	const { dir, run, dockerCalls } = makeSandbox(swarmRole);
+const runStep = (
+	swarmRole: string,
+	existingConfig?: string,
+	traefikRunning = false,
+) => {
+	const { dir, run, dockerCalls } = makeSandbox(swarmRole, traefikRunning);
 	const traefikDir = path.join(dir, "traefik");
 	mkdirSync(path.join(traefikDir, "dynamic"), { recursive: true });
 	const configPath = path.join(traefikDir, "traefik.yml");
@@ -139,7 +144,7 @@ describe("createServerTraefikConfig", () => {
 		expect(parse(config).providers.file).toBeDefined();
 	});
 
-	it("removes the Swarm provider from an existing default worker config and restarts Traefik", () => {
+	it("removes the Swarm provider from an existing stopped worker config", () => {
 		const original = `${getDefaultServerTraefikConfig()}\n`;
 		const { config, backup, tmpLeft, dockerCalls, output } = runStep(
 			WORKER,
@@ -149,7 +154,7 @@ describe("createServerTraefikConfig", () => {
 		expect(config).toBe(`${getDefaultServerTraefikConfig(false)}\n`);
 		expect(backup).toBe(original);
 		expect(tmpLeft).toBe(false);
-		expect(dockerCalls).toContain("restart dokploy-traefik");
+		expect(dockerCalls.some((call) => call.startsWith("restart"))).toBe(false);
 		expect(output).toContain("Removed Swarm provider");
 	});
 
@@ -162,7 +167,16 @@ describe("createServerTraefikConfig", () => {
 		expect(config).toContain("# Custom Traefik config");
 		expect(config).not.toContain("keep watching");
 		expect(backup).toBe(handEdited);
-		expect(dockerCalls).toContain("restart dokploy-traefik");
+		expect(dockerCalls.some((call) => call.startsWith("restart"))).toBe(false);
+	});
+
+	it("leaves a running worker's Traefik and configuration unchanged", () => {
+		const original = `${getDefaultServerTraefikConfig()}\n`;
+		const { config, backup, dockerCalls } = runStep(WORKER, original, true);
+
+		expect(config).toBe(original);
+		expect(backup).toBeNull();
+		expect(dockerCalls.some((call) => call.startsWith("restart"))).toBe(false);
 	});
 
 	it("removes an inline Swarm provider on a worker", () => {

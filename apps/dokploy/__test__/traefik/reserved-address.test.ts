@@ -3,15 +3,26 @@ import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { connectTraefikToReservedAddress } from "@dokploy/server/setup/server-setup";
-import { initializeStandaloneTraefik } from "@dokploy/server/setup/traefik-setup";
+import {
+	initializeStandaloneTraefik,
+	TRAEFIK_VERSION,
+} from "@dokploy/server/setup/traefik-setup";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { getRemoteDockerMock } = vi.hoisted(() => ({
+const { getRemoteDockerMock, ensureTraefikDiscoveryMock } = vi.hoisted(() => ({
 	getRemoteDockerMock: vi.fn(),
+	ensureTraefikDiscoveryMock: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock("@dokploy/server/utils/servers/remote-docker", () => ({
 	getRemoteDocker: getRemoteDockerMock,
+}));
+
+vi.mock("@dokploy/server/setup/traefik-discovery", async (importOriginal) => ({
+	...(await importOriginal<
+		typeof import("@dokploy/server/setup/traefik-discovery")
+	>()),
+	ensureTraefikDiscovery: ensureTraefikDiscoveryMock,
 }));
 
 type Endpoints = Record<
@@ -75,6 +86,7 @@ const fakeDocker = ({
 			const c = find(ref);
 			return {
 				Id: c.id,
+				Config: { Image: `traefik:v${TRAEFIK_VERSION}` },
 				State: {
 					Running: c.running,
 					Status: c.running ? "running" : "exited",
@@ -256,7 +268,9 @@ describe("initializeStandaloneTraefik network address", () => {
 			const fake = fakeDocker({ ipam, startError });
 			getRemoteDockerMock.mockResolvedValue(fake.docker);
 
-			await initializeStandaloneTraefik({ serverId: "server" });
+			await expect(
+				initializeStandaloneTraefik({ serverId: "server" }),
+			).rejects.toThrow(startError);
 
 			expect(attachedAddresses(fake.created)).toEqual(["10.0.1.254"]);
 		},

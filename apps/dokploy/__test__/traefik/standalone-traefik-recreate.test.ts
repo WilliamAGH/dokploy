@@ -5,12 +5,22 @@ import {
 } from "@dokploy/server/setup/traefik-setup";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ getRemoteDocker: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+	getRemoteDocker: vi.fn(),
+	ensureTraefikDiscovery: vi.fn().mockResolvedValue(undefined),
+}));
 
 vi.mock("@dokploy/server/db", () => ({ db: {} }));
 
 vi.mock("@dokploy/server/utils/servers/remote-docker", () => ({
 	getRemoteDocker: mocks.getRemoteDocker,
+}));
+
+vi.mock("@dokploy/server/setup/traefik-discovery", async (importOriginal) => ({
+	...(await importOriginal<
+		typeof import("@dokploy/server/setup/traefik-discovery")
+	>()),
+	ensureTraefikDiscovery: mocks.ensureTraefikDiscovery,
 }));
 
 const frame = (text: string) => {
@@ -35,7 +45,14 @@ interface FakeOptions {
 	crashLoop?: boolean;
 	restoreError?: Error;
 	backupRenameError?: Error;
-	oldNetworks?: Record<string, { NetworkID: string; Aliases?: string[] }>;
+	oldNetworks?: Record<
+		string,
+		{
+			NetworkID: string;
+			Aliases?: string[];
+			IPAMConfig?: { IPv4Address: string };
+		}
+	>;
 	connectError?: Error;
 }
 
@@ -92,6 +109,21 @@ const fakeDocker = ({
 				c.id === "new" && crashLoop ? `crash-${++restarts}` : "steady";
 			return {
 				Id: c.id,
+				Image: "sha256:previous-image",
+				Config: {
+					Image: `traefik:v${TRAEFIK_VERSION}`,
+					Env: ["EXISTING=value"],
+					ExposedPorts: { "443/tcp": {} },
+				},
+				HostConfig: {
+					Binds: [
+						"/var/run/docker.sock:/var/run/docker.sock",
+						"/etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml",
+					],
+					PortBindings: {
+						"443/tcp": [{ HostPort: "443", HostIp: "127.0.0.1" }],
+					},
+				},
 				State: {
 					Running: c.running,
 					Status: c.running
@@ -224,6 +256,7 @@ const recreate = async (
 describe("initializeStandaloneTraefik", () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
+		mocks.ensureTraefikDiscovery.mockResolvedValue(undefined);
 		vi.useFakeTimers();
 		vi.spyOn(console, "log").mockImplementation(() => {});
 	});
@@ -235,6 +268,9 @@ describe("initializeStandaloneTraefik", () => {
 
 	it("keeps the old container until the new one stays up, then removes it", async () => {
 		const fake = fakeDocker();
+		mocks.ensureTraefikDiscovery.mockImplementationOnce(async () => {
+			fake.log.push("ensure discovery");
+		});
 
 		const error = await recreate(fake, {
 			additionalPorts: [
@@ -244,6 +280,7 @@ describe("initializeStandaloneTraefik", () => {
 
 		expect(error).toBeNull();
 		expect(fake.log).toEqual([
+			"ensure discovery",
 			"create new",
 			"stop old",
 			"rename old -> dokploy-traefik-previous",
@@ -259,9 +296,57 @@ describe("initializeStandaloneTraefik", () => {
 			Image: `traefik:v${TRAEFIK_VERSION}`,
 			HostConfig: { PortBindings: { "8080/tcp": [{ HostPort: "8080" }] } },
 		});
+		expect(fake.createdWith()?.HostConfig).toEqual(
+			expect.objectContaining({
+				Binds: expect.not.arrayContaining([
+					expect.stringContaining("/var/run/docker.sock"),
+				]),
+				Mounts: [
+					expect.objectContaining({
+						Type: "volume",
+						Source: "dokploy-traefik-discovery",
+						Target: "/var/run",
+						ReadOnly: true,
+					}),
+				],
+			}),
+		);
+		expect(mocks.ensureTraefikDiscovery).toHaveBeenCalledWith(fake.docker);
 	});
 
-	it("downloads the image first and touches nothing when the download fails", async () => {
+	it("leaves the old container running when discovery cannot start", async () => {
+		const fake = fakeDocker();
+		const failure = new Error("discovery proxy is not healthy");
+		mocks.ensureTraefikDiscovery.mockRejectedValueOnce(failure);
+
+		const error = await recreate(fake);
+
+		expect(error).toBe(failure);
+		expect(fake.log).toEqual([]);
+		expect(fake.containers).toEqual([
+			{ id: "old", name: "dokploy-traefik", running: true },
+		]);
+	});
+
+	it("does not stop a running backup when discovery cannot start", async () => {
+		const fake = fakeDocker({
+			oldRunning: null,
+			staleBackup: true,
+			staleBackupRunning: true,
+		});
+		const failure = new Error("discovery proxy is not healthy");
+		mocks.ensureTraefikDiscovery.mockRejectedValueOnce(failure);
+
+		const error = await recreate(fake);
+
+		expect(error).toBe(failure);
+		expect(fake.log).toEqual([]);
+		expect(fake.containers).toEqual([
+			{ id: "stale", name: "dokploy-traefik-previous", running: true },
+		]);
+	});
+
+	it("keeps the old container running when the image download fails", async () => {
 		const fake = fakeDocker({
 			imagePresent: false,
 			pullEvents: [{ error: "toomanyrequests: pull rate limit reached" }],
@@ -379,6 +464,37 @@ describe("initializeStandaloneTraefik", () => {
 			"my-compose-id": { NetworkID: "my-compose-id" },
 			"manual-net-id": { NetworkID: "manual-net-id", Aliases: ["proxy"] },
 		});
+	});
+
+	it("migrates the socket while retaining the current image, private port and fixed network address", async () => {
+		const fake = fakeDocker({
+			oldNetworks: {
+				"isolated-ingress": {
+					NetworkID: "isolated",
+					Aliases: ["proxy"],
+					IPAMConfig: { IPv4Address: "10.0.3.254" },
+				},
+			},
+		});
+
+		expect(await recreate(fake, { preserveSettings: true })).toBeNull();
+		expect(fake.createdWith()).toMatchObject({
+			Image: "sha256:previous-image",
+			Env: ["EXISTING=value"],
+			HostConfig: {
+				Binds: ["/etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml"],
+				PortBindings: { "443/tcp": [{ HostPort: "443", HostIp: "127.0.0.1" }] },
+			},
+			NetworkingConfig: {
+				EndpointsConfig: {
+					"isolated-ingress": {
+						Aliases: ["proxy"],
+						IPAMConfig: { IPv4Address: "10.0.3.254" },
+					},
+				},
+			},
+		});
+		expect(fake.log).not.toContain("connect new -> isolated");
 	});
 
 	it("keeps the old container running when the new one cannot join a network", async () => {
@@ -499,7 +615,7 @@ describe("initializeStandaloneTraefik", () => {
 		]);
 	});
 
-	it("keeps the old behaviour on a fresh setup that fails: logs instead of throwing", async () => {
+	it("propagates a fresh setup failure after removing the failed container", async () => {
 		const fake = fakeDocker({
 			oldRunning: null,
 			startError: new Error("port is already allocated"),
@@ -507,7 +623,7 @@ describe("initializeStandaloneTraefik", () => {
 
 		const error = await recreate(fake);
 
-		expect(error).toBeNull();
+		expect(error?.message).toBe("port is already allocated");
 		expect(fake.log).toEqual([
 			"create new",
 			"rename new -> dokploy-traefik",

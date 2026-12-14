@@ -1477,6 +1477,7 @@ export const settingsRouter = createTRPCRouter({
 					env,
 					additionalPorts: ports,
 					serverId,
+					upgradeImage: true,
 				});
 			} catch (error) {
 				release();

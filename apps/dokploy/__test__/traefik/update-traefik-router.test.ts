@@ -152,6 +152,7 @@ describe("Traefik update endpoints", () => {
 				{ targetPort: 8080, publishedPort: 8080, protocol: "tcp" },
 			],
 			serverId: "server-a",
+			upgradeImage: true,
 		});
 		expect(mocks.pullTraefikImage.mock.invocationCallOrder[0]).toBeLessThan(
 			mocks.writeTraefikSetup.mock.invocationCallOrder[0]!,

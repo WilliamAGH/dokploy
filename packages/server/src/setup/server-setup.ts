@@ -26,6 +26,10 @@ import {
 	TRAEFIK_NETWORK,
 } from "../utils/traefik/reserved-address";
 import { setupMonitoring } from "./monitoring-setup";
+import {
+	ensureTraefikDiscoveryScript,
+	traefikDiscoveryMount,
+} from "./traefik-discovery";
 
 const generateToken = () => {
 	const array = new Uint8Array(64);
@@ -329,10 +333,26 @@ const installRequirements = async (
 						reject(err);
 						return;
 					}
+					let remoteExit: { code: number | null; signal?: string } | undefined;
 					stream
+						.on("exit", (code: number | null, signal?: string) => {
+							remoteExit = { code, signal };
+						})
 						.on("close", () => {
 							client.end();
-							resolve();
+							if (remoteExit?.code === 0) {
+								resolve();
+							} else {
+								reject(
+									new Error(
+										remoteExit === undefined
+											? "Server setup ended without an SSH exit status"
+											: remoteExit.code === null
+												? `Server setup terminated by ${remoteExit.signal ?? "a signal"}`
+												: `Server setup exited with status ${remoteExit.code}`,
+									),
+								);
+							}
 						})
 						.on("data", (data: string) => {
 							onData?.(data.toString());
@@ -722,6 +742,9 @@ export const createServerTraefikConfig = (
 	if [ -f "${configPath}" ]; then
 		echo "Traefik config already exists ✅"
 		if ${isSwarmWorker}; then
+			if [ "$($SUDO_CMD docker inspect --format '{{.State.Running}}' dokploy-traefik 2>/dev/null || true)" = true ]; then
+				echo "Traefik is running; its configuration was left unchanged."
+			else
 			(
 				command -v flock > /dev/null && flock 9
 				tmp=$(mktemp)
@@ -733,14 +756,11 @@ export const createServerTraefikConfig = (
 					# Write in place: the file is bind-mounted, a new inode would not reach the container.
 					cat "$tmp" > "${configPath}"
 					echo "Removed Swarm provider from Traefik config (Swarm worker), backup at ${configPath}.bak ✅"
-					if $SUDO_CMD docker inspect dokploy-traefik > /dev/null 2>&1; then
-						$SUDO_CMD docker restart dokploy-traefik > /dev/null
-						echo "Traefik restarted ✅"
-					fi
 				elif [ "$status" -eq 2 ]; then
 					echo "⚠️ Could not remove providers.swarm from ${configPath} automatically. Swarm workers can't use it, remove it manually and restart dokploy-traefik."
 				fi
 			) 9> /tmp/dokploy-traefik-config.lock
+			fi
 		fi
 	elif ${isSwarmWorker}; then
 		echo "${workerConfig}" > "${configPath}"
@@ -774,25 +794,20 @@ export const installRClone = () => `
 
 export const createTraefikInstance = () => {
 	const command = `
-	    # Check if dokpyloy-traefik exists
 		if $SUDO_CMD docker service inspect dokploy-traefik > /dev/null 2>&1; then
-			echo "Migrating Traefik to Standalone..."
-			$SUDO_CMD docker service rm dokploy-traefik
-			sleep 8
-			echo "Traefik migrated to Standalone ✅"
-		fi
-
-		if $SUDO_CMD docker inspect dokploy-traefik > /dev/null 2>&1; then
+			echo "Traefik service already exists ✅"
+		elif $SUDO_CMD docker inspect dokploy-traefik > /dev/null 2>&1; then
 			echo "Traefik already exists ✅"
 		else
 			# Create the dokploy-traefik container
+			${ensureTraefikDiscoveryScript("$SUDO_CMD docker")}
 			TRAEFIK_VERSION=${TRAEFIK_VERSION}
 			$SUDO_CMD docker run -d \
 				--name dokploy-traefik \
 				--restart always \
 				-v /etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml \
 				-v /etc/dokploy/traefik/dynamic:/etc/dokploy/traefik/dynamic \
-				-v /var/run/docker.sock:/var/run/docker.sock \
+				--mount type=volume,src=${traefikDiscoveryMount.Source},dst=${traefikDiscoveryMount.Target},readonly,volume-nocopy \
 				-p ${TRAEFIK_SSL_PORT}:${TRAEFIK_SSL_PORT} \
 				-p ${TRAEFIK_PORT}:${TRAEFIK_PORT} \
 				-p ${TRAEFIK_HTTP3_PORT}:${TRAEFIK_HTTP3_PORT}/udp \

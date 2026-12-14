@@ -5,11 +5,13 @@ import {
 	execAsyncRemote,
 } from "@dokploy/server/utils/process/execAsync";
 import { and, eq, isNull } from "drizzle-orm";
+import type { MountSettings } from "dockerode";
 
 import semver from "semver";
 import { docker, TRAEFIK_CONTAINER_NAME_FILTER } from "../constants";
 import { db } from "../db";
 import { compose } from "../db/schema";
+import { isRawDockerSocket } from "../setup/traefik-discovery";
 import {
 	ensureTraefikImage,
 	initializeStandaloneTraefik,
@@ -17,6 +19,7 @@ import {
 	TRAEFIK_VERSION,
 	type TraefikOptions,
 } from "../setup/traefik-setup";
+import { getRemoteDocker } from "../utils/servers/remote-docker";
 export interface IUpdateData {
 	latestVersion: string | null;
 	updateAvailable: boolean;
@@ -321,6 +324,35 @@ export const reloadDockerResource = async (
 	version?: string,
 ) => {
 	const resourceType = await getDockerResourceType(resourceName, serverId);
+	if (resourceName === "dokploy-traefik" && resourceType !== "unknown") {
+		const client = await getRemoteDocker(serverId);
+		const usesRawSocket =
+			resourceType === "standalone"
+				? (await client.getContainer(resourceName).inspect()).Mounts.some(
+						(mount) =>
+							isRawDockerSocket(mount.Source) ||
+							isRawDockerSocket(mount.Destination),
+					)
+				: await client
+						.getService(resourceName)
+						.inspect()
+						.then(({ Spec }) => {
+							const task = Spec.TaskTemplate;
+							return (
+								task &&
+								"ContainerSpec" in task &&
+								task.ContainerSpec?.Mounts?.some(
+									(mount: MountSettings) =>
+										isRawDockerSocket(mount.Source) ||
+										isRawDockerSocket(mount.Target),
+								)
+							);
+						});
+		if (usesRawSocket) {
+			await writeTraefikSetup({ serverId, preserveSettings: true });
+			return;
+		}
+	}
 	let command = "";
 	if (resourceType === "service") {
 		if (resourceName === "dokploy") {
@@ -540,6 +572,8 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 			env: input.env,
 			additionalPorts: input.additionalPorts,
 			serverId: input.serverId,
+			upgradeImage: input.upgradeImage,
+			preserveSettings: input.preserveSettings,
 		});
 		await reconnectServicesToTraefik(input.serverId);
 	} else if (resourceType === "standalone") {
@@ -547,6 +581,8 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 			env: input.env,
 			additionalPorts: input.additionalPorts,
 			serverId: input.serverId,
+			upgradeImage: input.upgradeImage,
+			preserveSettings: input.preserveSettings,
 		});
 
 		await reconnectServicesToTraefik(input.serverId);
