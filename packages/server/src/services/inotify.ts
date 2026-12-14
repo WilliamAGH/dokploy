@@ -93,8 +93,7 @@ while :; do
 	if [ -z "$failed_cid" ] && scanner_ready; then
 		break
 	fi
-	if [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null || true)" ]; then
-		rmdir "$lock" 2>/dev/null || true
+	if [ -n "$(find "$lock" -maxdepth 0 -mmin +2 2>/dev/null || true)" ] && rmdir "$lock" 2>/dev/null; then
 		continue
 	fi
 	waited=$((waited + 1))
