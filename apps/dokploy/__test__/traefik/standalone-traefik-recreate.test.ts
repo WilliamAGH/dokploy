@@ -183,7 +183,7 @@ const fakeDocker = ({
 		getImage: () => ({
 			inspect: async () => {
 				if (!hasImage) throw new Error("No such image");
-				return {};
+				return { Id: "sha256:previous-image" };
 			},
 		}),
 		pull: async () => {
@@ -479,7 +479,7 @@ describe("initializeStandaloneTraefik", () => {
 
 		expect(await recreate(fake, { preserveSettings: true })).toBeNull();
 		expect(fake.createdWith()).toMatchObject({
-			Image: "sha256:previous-image",
+			Image: `traefik:v${TRAEFIK_VERSION}`,
 			Env: ["EXISTING=value"],
 			HostConfig: {
 				Binds: ["/etc/dokploy/traefik/traefik.yml:/etc/traefik/traefik.yml"],
@@ -495,6 +495,7 @@ describe("initializeStandaloneTraefik", () => {
 			},
 		});
 		expect(fake.log).not.toContain("connect new -> isolated");
+		expect(fake.log).not.toContain("remove old");
 	});
 
 	it("keeps the old container running when the new one cannot join a network", async () => {

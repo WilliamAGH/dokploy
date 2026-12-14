@@ -11,7 +11,13 @@ import semver from "semver";
 import { docker, TRAEFIK_CONTAINER_NAME_FILTER } from "../constants";
 import { db } from "../db";
 import { compose } from "../db/schema";
-import { isRawDockerSocket } from "../setup/traefik-discovery";
+import {
+	ensureSwarmTraefikDiscovery,
+	ensureTraefikDiscovery,
+	isRawDockerSocket,
+	traefikDiscoveryMount,
+	traefikSwarmDiscoveryMount,
+} from "../setup/traefik-discovery";
 import {
 	ensureTraefikImage,
 	initializeStandaloneTraefik,
@@ -326,31 +332,51 @@ export const reloadDockerResource = async (
 	const resourceType = await getDockerResourceType(resourceName, serverId);
 	if (resourceName === "dokploy-traefik" && resourceType !== "unknown") {
 		const client = await getRemoteDocker(serverId);
-		const usesRawSocket =
+		const mounts: { source?: string; destination: string }[] =
 			resourceType === "standalone"
-				? (await client.getContainer(resourceName).inspect()).Mounts.some(
-						(mount) =>
-							isRawDockerSocket(mount.Source) ||
-							isRawDockerSocket(mount.Destination),
+				? (await client.getContainer(resourceName).inspect()).Mounts.map(
+						(mount) => ({
+							source: mount.Name ?? mount.Source,
+							destination: mount.Destination,
+						}),
 					)
 				: await client
 						.getService(resourceName)
 						.inspect()
 						.then(({ Spec }) => {
 							const task = Spec.TaskTemplate;
-							return (
-								task &&
-								"ContainerSpec" in task &&
-								task.ContainerSpec?.Mounts?.some(
-									(mount: MountSettings) =>
-										isRawDockerSocket(mount.Source) ||
-										isRawDockerSocket(mount.Target),
-								)
-							);
+							return task && "ContainerSpec" in task
+								? (task.ContainerSpec?.Mounts ?? []).map(
+										(mount: MountSettings) => ({
+											source: mount.Source,
+											destination: mount.Target,
+										}),
+									)
+								: [];
 						});
-		if (usesRawSocket) {
+		if (
+			mounts.some(
+				(mount) =>
+					isRawDockerSocket(mount.source) ||
+					isRawDockerSocket(mount.destination),
+			)
+		) {
 			await writeTraefikSetup({ serverId, preserveSettings: true });
 			return;
+		}
+		const discovery =
+			resourceType === "standalone"
+				? traefikDiscoveryMount
+				: traefikSwarmDiscoveryMount;
+		if (
+			mounts.some(
+				(mount) =>
+					mount.source === discovery.Source &&
+					mount.destination === discovery.Target,
+			)
+		) {
+			if (resourceType === "standalone") await ensureTraefikDiscovery(client);
+			else await ensureSwarmTraefikDiscovery(client);
 		}
 	}
 	let command = "";
@@ -574,6 +600,7 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 			serverId: input.serverId,
 			upgradeImage: input.upgradeImage,
 			preserveSettings: input.preserveSettings,
+			preservePorts: input.preservePorts,
 		});
 		await reconnectServicesToTraefik(input.serverId);
 	} else if (resourceType === "standalone") {
@@ -583,6 +610,7 @@ export const writeTraefikSetup = async (input: TraefikOptions) => {
 			serverId: input.serverId,
 			upgradeImage: input.upgradeImage,
 			preserveSettings: input.preserveSettings,
+			preservePorts: input.preservePorts,
 		});
 
 		await reconnectServicesToTraefik(input.serverId);

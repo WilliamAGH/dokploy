@@ -153,6 +153,7 @@ describe("Traefik update endpoints", () => {
 			],
 			serverId: "server-a",
 			upgradeImage: true,
+			preservePorts: true,
 		});
 		expect(mocks.pullTraefikImage.mock.invocationCallOrder[0]).toBeLessThan(
 			mocks.writeTraefikSetup.mock.invocationCallOrder[0]!,

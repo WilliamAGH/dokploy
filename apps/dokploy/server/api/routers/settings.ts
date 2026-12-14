@@ -1053,6 +1053,7 @@ export const settingsRouter = createTRPCRouter({
 				env: envs,
 				additionalPorts: ports,
 				serverId: input.serverId,
+				preservePorts: true,
 			}).catch((err) => {
 				console.error("writeTraefikEnv background writeTraefikSetup:", err);
 			});
@@ -1478,6 +1479,7 @@ export const settingsRouter = createTRPCRouter({
 					additionalPorts: ports,
 					serverId,
 					upgradeImage: true,
+					preservePorts: true,
 				});
 			} catch (error) {
 				release();

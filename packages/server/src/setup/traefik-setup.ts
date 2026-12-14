@@ -13,6 +13,7 @@ import type {
 	Container,
 	ContainerCreateOptions,
 	CreateServiceOptions,
+	EndpointSettings,
 	EndpointsConfig,
 	MountSettings,
 	PortBinding,
@@ -68,6 +69,7 @@ export interface TraefikOptions {
 	serverId?: string;
 	upgradeImage?: boolean;
 	preserveSettings?: boolean;
+	preservePorts?: boolean;
 	additionalPorts?: {
 		targetPort: number;
 		publishedPort: number;
@@ -102,6 +104,7 @@ const recreateStandaloneTraefik = async ({
 	serverId,
 	upgradeImage,
 	preserveSettings,
+	preservePorts,
 	additionalPorts = [],
 }: TraefikOptions) => {
 	const { MAIN_TRAEFIK_PATH, DYNAMIC_TRAEFIK_PATH } = paths(!!serverId);
@@ -172,7 +175,14 @@ const recreateStandaloneTraefik = async ({
 	}
 	if (preserveSettings) {
 		if (!currentInfo) throw new Error("Traefik is missing");
-		settings.Image = currentInfo.Image;
+		const reference = currentInfo.Config.Image;
+		const image = await docker.getImage(reference).inspect();
+		if (image.Id !== currentInfo.Image) {
+			throw new Error(
+				"The current Traefik image reference resolves to different bytes",
+			);
+		}
+		settings.Image = reference;
 		settings.Env = currentInfo.Config.Env;
 		settings.Cmd = currentInfo.Config.Cmd;
 		settings.Entrypoint = currentInfo.Config.Entrypoint;
@@ -192,6 +202,10 @@ const recreateStandaloneTraefik = async ({
 				traefikDiscoveryMount,
 			];
 		}
+	}
+	if (preservePorts && currentInfo && settings.HostConfig) {
+		settings.HostConfig.PortBindings = currentInfo.HostConfig.PortBindings;
+		settings.ExposedPorts = currentInfo.Config.ExposedPorts;
 	}
 	for (const [port, desired] of Object.entries(portBindings)) {
 		const previous = currentInfo?.HostConfig?.PortBindings?.[port]?.filter(
@@ -214,7 +228,13 @@ const recreateStandaloneTraefik = async ({
 			};
 		}
 	}
-	const reserved = await readTraefikAddressCandidates(docker, containerName);
+	const mainNetwork = currentInfo?.NetworkSettings?.Networks?.[TRAEFIK_NETWORK];
+	const fixedAddress = preserveSettings
+		? mainNetwork?.IPAMConfig?.IPv4Address
+		: undefined;
+	const reserved = fixedAddress
+		? [fixedAddress]
+		: await readTraefikAddressCandidates(docker, containerName);
 
 	let created: Container | undefined;
 	let movedAside = false;
@@ -234,7 +254,7 @@ const recreateStandaloneTraefik = async ({
 	const prepareContainer = async (address?: string) => {
 		// Created first so an interrupted update can be detected.
 		const container = await docker.createContainer(
-			withTraefikNetwork(settings, address, fixedNetworks),
+			withTraefikNetwork(settings, address, fixedNetworks, mainNetwork),
 		);
 		created = container;
 		for (const [name, endpoint] of otherNetworks) {
@@ -250,7 +270,7 @@ const recreateStandaloneTraefik = async ({
 	try {
 		const deadline = Date.now() + RESERVED_ATTACH_BUDGET_MS;
 		for (const address of reserved) {
-			if (Date.now() > deadline) break;
+			if (!fixedAddress && Date.now() > deadline) break;
 			const candidate = await prepareContainer(address);
 			await moveCurrentAside();
 			await candidate.rename({ name: containerName });
@@ -260,11 +280,12 @@ const recreateStandaloneTraefik = async ({
 				console.log(`Traefik could not attach at ${address}: `, error);
 				await candidate.remove({ force: true }).catch(() => {});
 				created = undefined;
-				if (isHostStartFailure(error)) throw error;
+				if (fixedAddress || isHostStartFailure(error)) throw error;
 				continue;
 			}
 			await waitUntilStable(candidate);
-			await current?.remove({ force: true }).catch(() => {});
+			if (!preserveSettings)
+				await current?.remove({ force: true }).catch(() => {});
 			console.log(`Traefik Started at reserved address ${address} ✅`);
 			return;
 		}
@@ -302,7 +323,8 @@ const recreateStandaloneTraefik = async ({
 		throw new Error(`${reason}. The previous Traefik was restored.`);
 	}
 
-	await current?.remove({ force: true }).catch(() => {});
+	// Keep the previous ingress after migration until operators verify live routes.
+	if (!preserveSettings) await current?.remove({ force: true }).catch(() => {});
 	console.log("Traefik Started ✅");
 };
 
@@ -419,14 +441,22 @@ const withTraefikNetwork = (
 	settings: ContainerCreateOptions,
 	address?: string,
 	otherEndpoints: EndpointsConfig = {},
+	current?: EndpointSettings,
 ): ContainerCreateOptions => ({
 	...settings,
 	NetworkingConfig: {
 		EndpointsConfig: {
 			...otherEndpoints,
-			[TRAEFIK_NETWORK]: address
-				? { IPAMConfig: { IPv4Address: address } }
-				: {},
+			[TRAEFIK_NETWORK]: {
+				Aliases: current?.Aliases,
+				IPAMConfig:
+					address || current?.IPAMConfig?.IPv6Address
+						? {
+								IPv4Address: address,
+								IPv6Address: current?.IPAMConfig?.IPv6Address,
+							}
+						: undefined,
+			},
 		},
 	},
 });
@@ -437,6 +467,7 @@ export const initializeTraefikService = async ({
 	serverId,
 	upgradeImage,
 	preserveSettings,
+	preservePorts,
 }: TraefikOptions) => {
 	const { MAIN_TRAEFIK_PATH, DYNAMIC_TRAEFIK_PATH } = paths(!!serverId);
 	const imageName = `traefik:v${TRAEFIK_VERSION}`;
@@ -503,7 +534,6 @@ export const initializeTraefikService = async ({
 		},
 	};
 	const docker = await getRemoteDocker(serverId);
-	await ensureSwarmTraefikDiscovery(docker);
 	const service = docker.getService(appName);
 	const inspect = await service.inspect().catch((error: unknown) => {
 		if (
@@ -527,35 +557,51 @@ export const initializeTraefikService = async ({
 		if (containerSpec && !upgradeImage && previousImage) {
 			containerSpec.Image = previousImage;
 		}
+		if (preservePorts) settings.EndpointSpec = inspect.Spec.EndpointSpec;
+		let update = settings;
 		if (preserveSettings && previousTask && "ContainerSpec" in previousTask) {
+			if (
+				!previousTask.Placement?.Constraints?.some(
+					(constraint: string) =>
+						constraint.replace(/\s/g, "") === "node.role==manager",
+				)
+			) {
+				throw new Error(
+					"Traefik must be constrained to Swarm managers before switching Docker discovery",
+				);
+			}
 			const previous = previousTask.ContainerSpec;
-			settings.TaskTemplate = {
-				...previousTask,
-				ContainerSpec: {
-					...previous,
-					Mounts: [
-						...(previous?.Mounts ?? []).filter(
-							(mount: MountSettings) =>
-								!isRawDockerSocket(mount.Source) &&
-								!isRawDockerSocket(mount.Target) &&
-								mount.Target !== "/var/run",
-						),
-						traefikSwarmDiscoveryMount,
-					],
+			update = {
+				...inspect.Spec,
+				TaskTemplate: {
+					...previousTask,
+					ContainerSpec: {
+						...previous,
+						Mounts: [
+							...(previous?.Mounts ?? []).filter(
+								(mount: MountSettings) =>
+									!isRawDockerSocket(mount.Source) &&
+									!isRawDockerSocket(mount.Target) &&
+									mount.Target !== "/var/run",
+							),
+							traefikSwarmDiscoveryMount,
+						],
+					},
 				},
 			};
-			settings.EndpointSpec = inspect.Spec.EndpointSpec;
 		}
+		await ensureSwarmTraefikDiscovery(docker);
 		await service.update({
 			version: Number.parseInt(inspect.Version.Index, 10),
-			...settings,
+			...update,
 			TaskTemplate: {
-				...settings.TaskTemplate,
-				ForceUpdate: inspect.Spec.TaskTemplate.ForceUpdate + 1,
+				...update.TaskTemplate,
+				ForceUpdate: (previousTask?.ForceUpdate ?? 0) + 1,
 			},
 		});
 		console.log("Traefik Updated ✅");
 	} else {
+		await ensureSwarmTraefikDiscovery(docker);
 		await docker.createService(settings);
 		console.log("Traefik Started ✅");
 	}
