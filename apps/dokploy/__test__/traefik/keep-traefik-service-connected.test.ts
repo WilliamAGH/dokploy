@@ -2,18 +2,48 @@ import { EventEmitter } from "node:events";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
-	commands: [] as string[],
+	tasks: [] as string[],
+	attached: new Set<string>(),
 	events: null as unknown as import("node:events").EventEmitter,
 	getEvents: vi.fn(),
 	inspect: vi.fn(),
 }));
 
 vi.mock("@dokploy/server/utils/process/execAsync", () => ({
-	execAsync: vi.fn(async (command: string) => {
-		mocks.commands.push(command);
-		return { stdout: "" };
-	}),
+	execAsync: vi.fn(),
 	execAsyncRemote: vi.fn(),
+}));
+
+vi.mock("@dokploy/server/utils/servers/remote-docker", () => ({
+	getRemoteDocker: async () => ({
+		listContainers: async () =>
+			mocks.tasks.map((id) => ({
+				Id: id,
+				Names: [`/dokploy-traefik.1.${id}`],
+				Labels: { "com.docker.swarm.service.name": "dokploy-traefik" },
+				NetworkSettings: {
+					Networks: mocks.attached.has(id)
+						? { myapp: { NetworkID: "myapp", EndpointID: "endpoint" } }
+						: {},
+				},
+			})),
+		getContainer: (id: string) => ({
+			inspect: async () => ({
+				State: { Running: true },
+				NetworkSettings: {
+					Networks: mocks.attached.has(id)
+						? { myapp: { NetworkID: "myapp", EndpointID: "endpoint" } }
+						: {},
+				},
+			}),
+		}),
+		getNetwork: () => ({
+			inspect: async () => ({ Id: "myapp" }),
+			connect: async ({ Container }: { Container: string }) => {
+				mocks.attached.add(Container);
+			},
+		}),
+	}),
 }));
 
 vi.mock("@dokploy/server/db", () => ({
@@ -34,9 +64,7 @@ vi.mock("@dokploy/server/constants", async (importOriginal) => ({
 
 import { keepTraefikServiceConnected } from "@dokploy/server/services/settings";
 
-const reconnects = () =>
-	mocks.commands.filter((c) => c.includes("docker network connect myapp"))
-		.length;
+const reconnects = () => mocks.attached.size;
 
 const standalone = (exists: boolean) =>
 	exists
@@ -45,7 +73,8 @@ const standalone = (exists: boolean) =>
 
 beforeEach(() => {
 	vi.useRealTimers();
-	mocks.commands = [];
+	mocks.tasks = ["task1"];
+	mocks.attached.clear();
 	standalone(false);
 	mocks.getEvents.mockReset().mockImplementation(async () => {
 		mocks.events = new EventEmitter();
@@ -72,6 +101,7 @@ describe("keepTraefikServiceConnected", () => {
 		});
 		expect(reconnects()).toBe(1);
 
+		mocks.tasks = ["task2"];
 		mocks.events.emit("data", Buffer.from("{}"));
 		await vi.waitFor(() => expect(reconnects()).toBe(2));
 	});
@@ -85,10 +115,12 @@ describe("keepTraefikServiceConnected", () => {
 			first.emit("error", new Error("socket hang up")),
 		).not.toThrow();
 		first.emit("close");
+		mocks.tasks = ["task2"];
 		await vi.advanceTimersByTimeAsync(5000);
 
 		expect(mocks.getEvents).toHaveBeenCalledTimes(2);
 		expect(reconnects()).toBe(2);
+		mocks.tasks = ["task3"];
 		mocks.events.emit("data", Buffer.from("{}"));
 		await vi.waitFor(() => expect(reconnects()).toBe(3));
 	});

@@ -4,8 +4,8 @@ import {
 	execAsync,
 	execAsyncRemote,
 } from "@dokploy/server/utils/process/execAsync";
-import { and, eq, isNull } from "drizzle-orm";
 import type { MountSettings } from "dockerode";
+import { and, eq, isNull } from "drizzle-orm";
 
 import semver from "semver";
 import { docker, TRAEFIK_CONTAINER_NAME_FILTER } from "../constants";
@@ -754,16 +754,79 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 	if (composeResult.length === 0) {
 		return;
 	}
-	let commands = "";
-
-	for (const compose of composeResult) {
-		commands += `docker network connect ${compose.appName} $(docker ps --filter "${TRAEFIK_CONTAINER_NAME_FILTER}" -q) >/dev/null 2>&1\n`;
+	const client = await getRemoteDocker(serverId);
+	const nameFilter = TRAEFIK_CONTAINER_NAME_FILTER.slice(
+		"name=".length,
+	).replaceAll("\\\\", "\\");
+	const containers = (
+		await client.listContainers({
+			filters: { name: [nameFilter], status: ["running"] },
+		})
+	).filter(
+		(container) =>
+			container.Names.includes("/dokploy-traefik") ||
+			container.Labels["com.docker.swarm.service.name"] === "dokploy-traefik",
+	);
+	if (containers.length === 0) {
+		throw new Error("No running Traefik container found for isolated networks");
 	}
 
-	if (serverId) {
-		await execAsyncRemote(serverId, commands);
-	} else {
-		await execAsync(commands);
+	const failures: Error[] = [];
+	for (const appName of new Set(composeResult.map((entry) => entry.appName))) {
+		const network = client.getNetwork(appName);
+		let networkId: string;
+		try {
+			networkId = (await network.inspect()).Id;
+		} catch (error) {
+			failures.push(
+				new Error(`Could not inspect network ${appName}: ${String(error)}`, {
+					cause: error,
+				}),
+			);
+			continue;
+		}
+		for (const { Id, NetworkSettings } of containers) {
+			if (
+				Object.values(NetworkSettings.Networks).some(
+					(endpoint) => endpoint.NetworkID === networkId && endpoint.EndpointID,
+				)
+			)
+				continue;
+			try {
+				await client.getNetwork(networkId).connect({ Container: Id });
+			} catch (error) {
+				try {
+					const current = await client.getContainer(Id).inspect();
+					if (
+						current.State.Running &&
+						Object.values(current.NetworkSettings?.Networks ?? {}).some(
+							(endpoint) =>
+								endpoint.NetworkID === networkId && endpoint.EndpointID,
+						)
+					)
+						continue;
+				} catch (inspectError) {
+					failures.push(
+						new Error(
+							`${appName} on Traefik ${Id}: ${String(error)}; could not verify attachment: ${String(inspectError)}`,
+							{ cause: error },
+						),
+					);
+					continue;
+				}
+				failures.push(
+					new Error(`${appName} on Traefik ${Id}: ${String(error)}`, {
+						cause: error,
+					}),
+				);
+			}
+		}
+	}
+	if (failures.length > 0) {
+		throw new AggregateError(
+			failures,
+			`Failed to reconnect isolated networks: ${failures.map((error) => error.message).join("; ")}`,
+		);
 	}
 };
 

@@ -1,96 +1,191 @@
-import { execFileSync } from "node:child_process";
-import { TRAEFIK_CONTAINER_NAME_FILTER } from "@dokploy/server/constants";
 import { reconnectServicesToTraefik } from "@dokploy/server/services/settings";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
 	findMany: vi.fn(),
+	getRemoteDocker: vi.fn(),
 	execAsync: vi.fn(),
-	execAsyncRemote: vi.fn(),
 }));
 
 vi.mock("@dokploy/server/db", () => ({
-	db: {
-		query: {
-			compose: {
-				findMany: mocks.findMany,
-			},
-		},
-	},
+	db: { query: { compose: { findMany: mocks.findMany } } },
+}));
+
+vi.mock("@dokploy/server/utils/servers/remote-docker", () => ({
+	getRemoteDocker: mocks.getRemoteDocker,
 }));
 
 vi.mock("@dokploy/server/utils/process/execAsync", () => ({
 	execAsync: mocks.execAsync,
-	execAsyncRemote: mocks.execAsyncRemote,
+	execAsyncRemote: vi.fn(),
 }));
 
-describe("reconnectServicesToTraefik", () => {
-	beforeEach(() => {
-		vi.clearAllMocks();
-		mocks.findMany.mockResolvedValue([]);
+type Container = {
+	Id: string;
+	Names: string[];
+	Labels: { [key: string]: string };
+};
+
+const dockerWith = (containers: Container[]) => {
+	const networks = new Map(containers.map(({ Id }) => [Id, new Set<string>()]));
+	const failures = new Map<string, string>();
+	const networkIds = new Map<string, string>();
+	const stoppedOnFailure = new Set<string>();
+	const stopped = new Set<string>();
+	const settings = (id: string) => ({
+		Networks: Object.fromEntries(
+			[...(networks.get(id) ?? [])].map((name) => [
+				name,
+				{
+					NetworkID: networkIds.get(`${id}:${name}`) ?? name,
+					EndpointID: "endpoint",
+				},
+			]),
+		),
 	});
+	const client = {
+		listContainers: vi.fn(
+			async ({ filters }: { filters: { name: string[] } }) => {
+				const name = new RegExp(filters.name[0] ?? "");
+				return containers
+					.filter((container) =>
+						container.Names.some((entry) => name.test(entry.slice(1))),
+					)
+					.map((container) => ({
+						...container,
+						NetworkSettings: settings(container.Id),
+					}));
+			},
+		),
+		getContainer: (id: string) => ({
+			inspect: async () => ({
+				State: { Running: !stopped.has(id) },
+				NetworkSettings: settings(id),
+			}),
+		}),
+		getNetwork: (name: string) => ({
+			inspect: async () => ({ Id: name }),
+			connect: async ({ Container }: { Container: string }) => {
+				const failure = failures.get(name);
+				if (failure) {
+					if (stoppedOnFailure.has(Container)) {
+						stopped.add(Container);
+						networks.get(Container)?.add(name);
+					}
+					throw new Error(failure);
+				}
+				const attached = networks.get(Container);
+				if (!attached) throw new Error("container not found");
+				if (attached.has(name)) throw new Error("already connected");
+				attached.add(name);
+			},
+		}),
+	};
+	mocks.getRemoteDocker.mockResolvedValue(client);
+	return { client, networks, failures, networkIds, stoppedOnFailure };
+};
 
-	it("does not execute an empty local command when no isolated deployments exist", async () => {
-		await reconnectServicesToTraefik();
-
-		expect(mocks.execAsync).not.toHaveBeenCalled();
-	});
-
-	it("does not execute an empty remote command when no isolated deployments exist", async () => {
-		await reconnectServicesToTraefik("server-id");
-
-		expect(mocks.execAsyncRemote).not.toHaveBeenCalled();
-	});
-
-	it("reconnects isolated deployments to the local Traefik network", async () => {
-		mocks.findMany.mockResolvedValue([
-			{ appName: "first-compose" },
-			{ appName: "second-compose" },
-		]);
-
-		await reconnectServicesToTraefik();
-
-		expect(mocks.execAsync).toHaveBeenCalledOnce();
-		expect(mocks.execAsync).toHaveBeenCalledWith(
-			`docker network connect first-compose $(docker ps --filter "${TRAEFIK_CONTAINER_NAME_FILTER}" -q) >/dev/null 2>&1\n` +
-				`docker network connect second-compose $(docker ps --filter "${TRAEFIK_CONTAINER_NAME_FILTER}" -q) >/dev/null 2>&1\n`,
-		);
-		expect(mocks.execAsyncRemote).not.toHaveBeenCalled();
-	});
-
-	it("reconnects isolated deployments on a remote server", async () => {
-		mocks.findMany.mockResolvedValue([{ appName: "remote-compose" }]);
-
-		await reconnectServicesToTraefik("server-id");
-
-		expect(mocks.execAsyncRemote).toHaveBeenCalledOnce();
-		expect(mocks.execAsyncRemote).toHaveBeenCalledWith(
-			"server-id",
-			`docker network connect remote-compose $(docker ps --filter "${TRAEFIK_CONTAINER_NAME_FILTER}" -q) >/dev/null 2>&1\n`,
-		);
-		expect(mocks.execAsync).not.toHaveBeenCalled();
-	});
+const standalone = {
+	Id: "standalone",
+	Names: ["/dokploy-traefik"],
+	Labels: {},
+};
+const swarmTask = (id: string) => ({
+	Id: id,
+	Names: [`/dokploy-traefik.1.${id}`],
+	Labels: { "com.docker.swarm.service.name": "dokploy-traefik" },
 });
 
-describe("the Traefik container name filter", () => {
-	// What docker receives after the shell expands the generated command's argument.
-	const filterDockerReceives = async () => {
-		mocks.findMany.mockResolvedValue([{ appName: "probe" }]);
-		await reconnectServicesToTraefik();
-		const command = String(mocks.execAsync.mock.calls.at(-1)?.[0]);
-		const quoted = command.match(/--filter ("[^"]*")/)?.[1];
-		expect(quoted).toBeDefined();
-		const argument = execFileSync("sh", ["-c", `printf %s ${quoted}`], {
-			encoding: "utf8",
-		});
-		return new RegExp(argument.replace(/^name=/, ""));
-	};
+beforeEach(() => {
+	vi.resetAllMocks();
+	mocks.findMany.mockResolvedValue([]);
+});
 
-	it("matches the standalone container and its Swarm service task only", async () => {
-		const name = await filterDockerReceives();
-		expect(name.test("dokploy-traefik")).toBe(true);
-		expect(name.test("dokploy-traefik.1.abc")).toBe(true);
-		expect(name.test("dokploy-traefik-old")).toBe(false);
-		expect(name.test("dokploy-traefik.1.abc-old")).toBe(false);
+describe("reconnectServicesToTraefik", () => {
+	it("does not contact Docker when there are no isolated deployments", async () => {
+		await reconnectServicesToTraefik("server-id");
+		expect(mocks.getRemoteDocker).not.toHaveBeenCalled();
+	});
+
+	it("keeps restored standalone attachments and connects missing networks", async () => {
+		mocks.findMany.mockResolvedValue([
+			{ appName: "already-attached" },
+			{ appName: "missing" },
+		]);
+		const { networks } = dockerWith([
+			standalone,
+			{ Id: "other", Names: ["/dokploy-traefik-old"], Labels: {} },
+		]);
+		networks.get("standalone")?.add("already-attached");
+		mocks.execAsync.mockRejectedValue(new Error("already connected"));
+
+		await reconnectServicesToTraefik();
+
+		expect(networks.get("standalone")).toEqual(
+			new Set(["already-attached", "missing"]),
+		);
+		expect(networks.get("other")).toEqual(new Set());
+	});
+
+	it("connects each running Swarm task on the requested server", async () => {
+		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
+		const { networks } = dockerWith([swarmTask("first"), swarmTask("second")]);
+
+		await reconnectServicesToTraefik("server-id");
+
+		expect(mocks.getRemoteDocker).toHaveBeenCalledWith("server-id");
+		expect(networks.get("first")).toEqual(new Set(["app"]));
+		expect(networks.get("second")).toEqual(new Set(["app"]));
+	});
+
+	it("handles overlapping reconnects when another call attaches the network first", async () => {
+		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
+		const { networks } = dockerWith([swarmTask("first")]);
+
+		await Promise.all([
+			reconnectServicesToTraefik(),
+			reconnectServicesToTraefik(),
+		]);
+
+		expect(networks.get("first")).toEqual(new Set(["app"]));
+	});
+
+	it("continues other connections and reports the actual failed network error", async () => {
+		mocks.findMany.mockResolvedValue([
+			{ appName: "broken" },
+			{ appName: "healthy" },
+		]);
+		const { networks, failures } = dockerWith([standalone]);
+		failures.set("broken", "network does not exist");
+
+		await expect(reconnectServicesToTraefik()).rejects.toThrow(
+			/broken.*network does not exist/,
+		);
+		expect(networks.get("standalone")).toEqual(new Set(["healthy"]));
+	});
+
+	it("does not mistake an attachment to a different network ID for success", async () => {
+		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
+		const { networks, failures, networkIds } = dockerWith([standalone]);
+		networks.get("standalone")?.add("app");
+		networkIds.set("standalone:app", "old-network-id");
+		failures.set("app", "network unavailable");
+		await expect(reconnectServicesToTraefik()).rejects.toThrow(
+			/network unavailable/,
+		);
+	});
+
+	it("does not treat a stopped task's retained network as an active connection", async () => {
+		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
+		const { failures, stoppedOnFailure } = dockerWith([swarmTask("first")]);
+		failures.set("app", "task stopped");
+		stoppedOnFailure.add("first");
+		await expect(reconnectServicesToTraefik()).rejects.toThrow(/task stopped/);
+	});
+
+	it("reports when no running Traefik container exists", async () => {
+		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
+		dockerWith([]);
+		await expect(reconnectServicesToTraefik()).rejects.toThrow(/Traefik/);
 	});
 });
