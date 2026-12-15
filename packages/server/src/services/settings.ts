@@ -404,6 +404,9 @@ export const reloadDockerResource = async (
 	} else {
 		await execAsync(command);
 	}
+	if (resourceName === "dokploy-traefik") {
+		await reconnectServicesToTraefik(serverId);
+	}
 };
 
 export const readEnvironmentVariables = async (
