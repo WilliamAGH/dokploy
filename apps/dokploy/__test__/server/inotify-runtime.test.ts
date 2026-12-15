@@ -168,6 +168,10 @@ describe("shared host inotify collector", () => {
 		const timeoutBin = join(dir, "timeout");
 		const dockerBin = join(dir, "docker");
 		try {
+			rmSync("/tmp/dokploy-inotify-scanner.lock", {
+				recursive: true,
+				force: true,
+			});
 			writeFileSync(imageIdFile, "sha256:img-v1\n");
 			writeFileSync(legacyFile, "1");
 			writeFileSync(
@@ -238,8 +242,10 @@ case "$cmd" in
 		done
 		img_id=$(cat "${imageIdFile}")
 		cid="cid-$(date +%s)-$$"
-		printf '%s\\n' "$cid" > "${cidFile}"
-		printf 'running %s %s\\n' "$img_id" "$img" > "${stateFile}"
+		printf '%s\\n' "$cid" > "${cidFile}.tmp.$$"
+		mv -f "${cidFile}.tmp.$$" "${cidFile}"
+		printf 'running %s %s\\n' "$img_id" "$img" > "${stateFile}.tmp.$$"
+		mv -f "${stateFile}.tmp.$$" "${stateFile}"
 		printf '%s\\n' "$cid"
 		;;
 	exec)
@@ -339,8 +345,15 @@ esac
 			]);
 			expect(firstConcurrent.error).toBeUndefined();
 			expect(secondConcurrent.error).toBeUndefined();
-			expect(readOps().filter((op) => op === "run")).toHaveLength(1);
-			expect(readOps().filter((op) => op === "exec")).toHaveLength(2);
+			const concurrentOps = readOps();
+			expect(
+				concurrentOps.filter((op) => op === "run"),
+				`concurrent ops: ${JSON.stringify(concurrentOps)}`,
+			).toHaveLength(1);
+			expect(
+				concurrentOps.filter((op) => op === "exec"),
+				`concurrent ops: ${JSON.stringify(concurrentOps)}`,
+			).toHaveLength(2);
 		} finally {
 			rmSync("/tmp/dokploy-inotify-scanner.lock", {
 				recursive: true,
