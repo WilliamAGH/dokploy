@@ -755,17 +755,15 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 		return;
 	}
 	const client = await getRemoteDocker(serverId);
-	const nameFilter = TRAEFIK_CONTAINER_NAME_FILTER.slice(
-		"name=".length,
-	).replaceAll("\\\\", "\\");
+	const nameFilter = TRAEFIK_CONTAINER_NAME_FILTER.slice("name=".length);
 	const containers = (
 		await client.listContainers({
 			filters: { name: [nameFilter], status: ["running"] },
 		})
 	).filter(
 		(container) =>
-			container.Names.includes("/dokploy-traefik") ||
-			container.Labels["com.docker.swarm.service.name"] === "dokploy-traefik",
+			container.Names?.includes("/dokploy-traefik") ||
+			container.Labels?.["com.docker.swarm.service.name"] === "dokploy-traefik",
 	);
 	if (containers.length === 0) {
 		throw new Error("No running Traefik container found for isolated networks");
@@ -778,6 +776,14 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 		try {
 			networkId = (await network.inspect()).Id;
 		} catch (error) {
+			if (
+				typeof error === "object" &&
+				error !== null &&
+				"statusCode" in error &&
+				(error as { statusCode?: number }).statusCode === 404
+			) {
+				continue;
+			}
 			failures.push(
 				new Error(`Could not inspect network ${appName}: ${String(error)}`, {
 					cause: error,
@@ -787,7 +793,7 @@ export const reconnectServicesToTraefik = async (serverId?: string) => {
 		}
 		for (const { Id, NetworkSettings } of containers) {
 			if (
-				Object.values(NetworkSettings.Networks).some(
+				Object.values(NetworkSettings?.Networks ?? {}).some(
 					(endpoint) => endpoint.NetworkID === networkId && endpoint.EndpointID,
 				)
 			)

@@ -23,12 +23,14 @@ vi.mock("@dokploy/server/utils/process/execAsync", () => ({
 type Container = {
 	Id: string;
 	Names: string[];
-	Labels: { [key: string]: string };
+	Labels: { [key: string]: string } | null;
+	nullNetworkSettings?: boolean;
 };
 
 const dockerWith = (containers: Container[]) => {
 	const networks = new Map(containers.map(({ Id }) => [Id, new Set<string>()]));
 	const failures = new Map<string, string>();
+	const inspectErrors = new Map<string, Error & { statusCode?: number }>();
 	const networkIds = new Map<string, string>();
 	const stoppedOnFailure = new Set<string>();
 	const stopped = new Set<string>();
@@ -54,7 +56,9 @@ const dockerWith = (containers: Container[]) => {
 					)
 					.map((container) => ({
 						...container,
-						NetworkSettings: settings(container.Id),
+						NetworkSettings: container.nullNetworkSettings
+							? { Networks: null }
+							: settings(container.Id),
 					}));
 			},
 		),
@@ -65,7 +69,11 @@ const dockerWith = (containers: Container[]) => {
 			}),
 		}),
 		getNetwork: (name: string) => ({
-			inspect: async () => ({ Id: name }),
+			inspect: async () => {
+				const inspectError = inspectErrors.get(name);
+				if (inspectError) throw inspectError;
+				return { Id: name };
+			},
 			connect: async ({ Container }: { Container: string }) => {
 				const failure = failures.get(name);
 				if (failure) {
@@ -90,6 +98,7 @@ const dockerWith = (containers: Container[]) => {
 		client,
 		networks,
 		failures,
+		inspectErrors,
 		networkIds,
 		stoppedOnFailure,
 		duplicates,
@@ -212,5 +221,55 @@ describe("reconnectServicesToTraefik", () => {
 		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
 		dockerWith([]);
 		await expect(reconnectServicesToTraefik()).rejects.toThrow(/Traefik/);
+	});
+
+	it("handles null Labels and null NetworkSettings.Networks from listContainers", async () => {
+		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
+		const { networks } = dockerWith([
+			{
+				Id: "unlabeled-null",
+				Names: ["/dokploy-traefik.1.unlabeled"],
+				Labels: null,
+			},
+			{ ...standalone, nullNetworkSettings: true },
+		]);
+
+		await reconnectServicesToTraefik();
+
+		expect(networks.get("standalone")).toEqual(new Set(["app"]));
+		expect(networks.get("unlabeled-null")).toEqual(new Set());
+	});
+
+	it("skips 404 missing networks for undeployed or stopped isolated stacks", async () => {
+		mocks.findMany.mockResolvedValue([
+			{ appName: "idle-compose" },
+			{ appName: "active-compose" },
+		]);
+		const { networks, inspectErrors } = dockerWith([standalone]);
+		inspectErrors.set(
+			"idle-compose",
+			Object.assign(new Error("no such network"), { statusCode: 404 }),
+		);
+
+		await reconnectServicesToTraefik();
+
+		expect(networks.get("standalone")).toEqual(new Set(["active-compose"]));
+	});
+
+	it("still fails on non-404 network inspect errors while connecting other networks", async () => {
+		mocks.findMany.mockResolvedValue([
+			{ appName: "daemon-error" },
+			{ appName: "active-compose" },
+		]);
+		const { networks, inspectErrors } = dockerWith([standalone]);
+		inspectErrors.set(
+			"daemon-error",
+			Object.assign(new Error("daemon unavailable"), { statusCode: 500 }),
+		);
+
+		await expect(reconnectServicesToTraefik()).rejects.toThrow(
+			/Could not inspect network daemon-error.*daemon unavailable/,
+		);
+		expect(networks.get("standalone")).toEqual(new Set(["active-compose"]));
 	});
 });
