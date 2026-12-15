@@ -32,6 +32,7 @@ const dockerWith = (containers: Container[]) => {
 	const networkIds = new Map<string, string>();
 	const stoppedOnFailure = new Set<string>();
 	const stopped = new Set<string>();
+	const duplicates = new Set<string>();
 	const settings = (id: string) => ({
 		Networks: Object.fromEntries(
 			[...(networks.get(id) ?? [])].map((name) => [
@@ -76,13 +77,23 @@ const dockerWith = (containers: Container[]) => {
 				}
 				const attached = networks.get(Container);
 				if (!attached) throw new Error("container not found");
-				if (attached.has(name)) throw new Error("already connected");
+				if (attached.has(name)) {
+					duplicates.add(`${Container}:${name}`);
+					throw new Error("already connected");
+				}
 				attached.add(name);
 			},
 		}),
 	};
 	mocks.getRemoteDocker.mockResolvedValue(client);
-	return { client, networks, failures, networkIds, stoppedOnFailure };
+	return {
+		client,
+		networks,
+		failures,
+		networkIds,
+		stoppedOnFailure,
+		duplicates,
+	};
 };
 
 const standalone = {
@@ -129,18 +140,29 @@ describe("reconnectServicesToTraefik", () => {
 
 	it("connects each running Swarm task on the requested server", async () => {
 		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
-		const { networks } = dockerWith([swarmTask("first"), swarmTask("second")]);
+		const { networks } = dockerWith([
+			swarmTask("first"),
+			swarmTask("second"),
+			{ Id: "unlabeled", Names: ["/dokploy-traefik.1.unlabeled"], Labels: {} },
+			{
+				Id: "old",
+				Names: ["/dokploy-traefik-old"],
+				Labels: swarmTask("old").Labels,
+			},
+		]);
 
 		await reconnectServicesToTraefik("server-id");
 
 		expect(mocks.getRemoteDocker).toHaveBeenCalledWith("server-id");
 		expect(networks.get("first")).toEqual(new Set(["app"]));
 		expect(networks.get("second")).toEqual(new Set(["app"]));
+		expect(networks.get("unlabeled")).toEqual(new Set());
+		expect(networks.get("old")).toEqual(new Set());
 	});
 
 	it("handles overlapping reconnects when another call attaches the network first", async () => {
 		mocks.findMany.mockResolvedValue([{ appName: "app" }]);
-		const { networks } = dockerWith([swarmTask("first")]);
+		const { networks, duplicates } = dockerWith([swarmTask("first")]);
 
 		await Promise.all([
 			reconnectServicesToTraefik(),
@@ -148,18 +170,21 @@ describe("reconnectServicesToTraefik", () => {
 		]);
 
 		expect(networks.get("first")).toEqual(new Set(["app"]));
+		expect(duplicates).toEqual(new Set(["first:app"]));
 	});
 
 	it("continues other connections and reports the actual failed network error", async () => {
 		mocks.findMany.mockResolvedValue([
 			{ appName: "broken" },
+			{ appName: "denied" },
 			{ appName: "healthy" },
 		]);
 		const { networks, failures } = dockerWith([standalone]);
 		failures.set("broken", "network does not exist");
+		failures.set("denied", "operation not permitted");
 
 		await expect(reconnectServicesToTraefik()).rejects.toThrow(
-			/broken.*network does not exist/,
+			/broken.*network does not exist.*denied.*operation not permitted/,
 		);
 		expect(networks.get("standalone")).toEqual(new Set(["healthy"]));
 	});
